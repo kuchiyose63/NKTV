@@ -7,9 +7,11 @@ import android.content.pm.PackageManager
 import android.media.AudioAttributes
 import android.media.AudioFormat
 import android.media.AudioRecord
+import android.media.AudioTrack
 import android.media.MediaCodec
 import android.media.MediaExtractor
 import android.media.MediaFormat
+import android.media.MediaMetadataRetriever
 import android.media.MediaPlayer
 import android.media.MediaRecorder
 import android.media.audiofx.AcousticEchoCanceler
@@ -22,7 +24,7 @@ import androidx.core.content.ContextCompat
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
-import org.json.JSONObject
+import org.json.JSONArray
 import java.io.BufferedReader
 import java.io.File
 import java.io.FileInputStream
@@ -44,13 +46,23 @@ class MainActivity : FlutterActivity() {
 
     private var pendingResult: MethodChannel.Result? = null
 
-    private var mediaPlayer: MediaPlayer? = null
     private var previewPlayer: MediaPlayer? = null
     private var selectedAudioUri: Uri? = null
-    private var isRecording = false
+    private var songDurationMs: Long = 1L
+
+    // Real-time Vocal Remover Player State
+    @Volatile private var isMusicPlaying = false
+    @Volatile private var stopMusicThread = false
+    @Volatile private var currentPositionMs: Long = 0L
+    @Volatile private var seekTargetMs: Long = -1L
+    @Volatile private var vocalCutAmount: Float = 0.0f // 0.0 = Normal, 1.0 = Total Vocal Remover (L-R)
+    @Volatile private var musicGain: Float = 1.0f
+
+    // Mic Recorder State
+    @Volatile private var isRecording = false
     private var recordedPath: String? = null
     private var mixedPath: String? = null
-    private var currentMicLevel: Double = 0.0
+    @Volatile private var currentMicLevel: Double = 0.0
 
     private var noiseCutEnabled = true
     private var echoCancelEnabled = true
@@ -79,7 +91,7 @@ class MainActivity : FlutterActivity() {
                     startActivityForResult(Intent.createChooser(intent, "Pilih File Lirik (.lrc)"), REQ_LRC)
                 }
 
-                "searchDownloadLrc" -> {
+                "searchLyricsList" -> {
                     val title = call.argument<String>("title")?.trim() ?: ""
                     val artist = call.argument<String>("artist")?.trim() ?: ""
                     if (title.isEmpty()) {
@@ -88,26 +100,69 @@ class MainActivity : FlutterActivity() {
                     }
                     thread(start = true) {
                         try {
-                            val responseMap = fetchOnlineLyrics(title, artist)
-                            runOnUiThread { result.success(responseMap) }
+                            val list = searchOnlineLyricsList(title, artist)
+                            runOnUiThread { result.success(list) }
                         } catch (e: Exception) {
                             runOnUiThread {
-                                result.error("LRC_ONLINE_ERR", e.message ?: "Gagal mengunduh lirik online", null)
+                                result.error("LRC_SEARCH_ERR", e.message ?: "Gagal mencari lirik", null)
                             }
                         }
                     }
                 }
 
+                "applySelectedLrc" -> {
+                    val syncedLrc = call.argument<String>("syncedLyrics") ?: ""
+                    val plainLrc = call.argument<String>("plainLyrics") ?: ""
+                    val trackName = call.argument<String>("trackName") ?: "Track"
+                    val artistName = call.argument<String>("artistName") ?: "Artist"
+
+                    try {
+                        val lines: ArrayList<HashMap<String, Any>> = ArrayList()
+                        var isSynced = false
+
+                        if (syncedLrc.isNotBlank()) {
+                            isSynced = true
+                            lines.addAll(parseLrcText(syncedLrc))
+                            val safeName = "${trackName}_${artistName}".replace(Regex("[^a-zA-Z0-9_-]"), "_")
+                            val lrcDir = File(getExternalFilesDir(null), "lyrics")
+                            if (!lrcDir.exists()) lrcDir.mkdirs()
+                            File(lrcDir, "$safeName.lrc").writeText(syncedLrc)
+                        } else if (plainLrc.isNotBlank()) {
+                            val rawLines = plainLrc.split("\n")
+                            for (i in rawLines.indices) {
+                                val txt = rawLines[i].trim()
+                                if (txt.isNotEmpty()) {
+                                    val item = HashMap<String, Any>()
+                                    item["timeMs"] = i * 3000L
+                                    item["text"] = txt
+                                    lines.add(item)
+                                }
+                            }
+                        }
+
+                        val resMap = HashMap<String, Any>()
+                        resMap["lines"] = lines
+                        resMap["isSynced"] = isSynced
+                        result.success(resMap)
+                    } catch (e: Exception) {
+                        result.error("APPLY_LRC_ERR", e.message ?: "Gagal memuat lirik terpilih", null)
+                    }
+                }
+
                 "playPauseMusic" -> {
-                    val mp = mediaPlayer
-                    if (mp == null) {
+                    val uri = selectedAudioUri
+                    if (uri == null) {
                         result.error("NO_AUDIO", "Pilih file MP3 terlebih dahulu", null)
                     } else {
-                        if (mp.isPlaying) {
-                            mp.pause()
+                        if (isMusicPlaying) {
+                            isMusicPlaying = false
                             result.success(false)
                         } else {
-                            mp.start()
+                            if (stopMusicThread || currentPositionMs >= songDurationMs) {
+                                if (currentPositionMs >= songDurationMs) currentPositionMs = 0L
+                                startVocalRemoverPlayer(uri)
+                            }
+                            isMusicPlaying = true
                             result.success(true)
                         }
                     }
@@ -115,33 +170,33 @@ class MainActivity : FlutterActivity() {
 
                 "seekMusic" -> {
                     val posMs = call.argument<Int>("positionMs") ?: 0
-                    mediaPlayer?.seekTo(posMs)
+                    seekTargetMs = posMs.toLong()
+                    currentPositionMs = posMs.toLong()
+                    result.success(true)
+                }
+
+                "setVocalRemover" -> {
+                    val cut = (call.argument<Double>("vocalCut") ?: 0.0).toFloat()
+                    vocalCutAmount = cut.coerceIn(0.0f, 1.0f)
+                    result.success(true)
+                }
+
+                "setMusicGain" -> {
+                    val g = (call.argument<Double>("gain") ?: 1.0).toFloat()
+                    musicGain = g.coerceIn(0.0f, 1.5f)
                     result.success(true)
                 }
 
                 "getMusicState" -> {
-                    val mp = mediaPlayer
-                    if (mp == null) {
-                        result.success(
-                            mapOf(
-                                "isPlaying" to false,
-                                "position" to 0,
-                                "duration" to 1,
-                                "micLevel" to currentMicLevel,
-                                "isRecording" to isRecording
-                            )
+                    result.success(
+                        mapOf(
+                            "isPlaying" to isMusicPlaying,
+                            "position" to currentPositionMs.toInt(),
+                            "duration" to songDurationMs.toInt().coerceAtLeast(1),
+                            "micLevel" to currentMicLevel,
+                            "isRecording" to isRecording
                         )
-                    } else {
-                        result.success(
-                            mapOf(
-                                "isPlaying" to mp.isPlaying,
-                                "position" to mp.currentPosition,
-                                "duration" to mp.duration.coerceAtLeast(1),
-                                "micLevel" to currentMicLevel,
-                                "isRecording" to isRecording
-                            )
-                        )
-                    }
+                    )
                 }
 
                 "setMicOptions" -> {
@@ -232,26 +287,183 @@ class MainActivity : FlutterActivity() {
         }
     }
 
-    private fun fetchOnlineLyrics(title: String, artist: String): HashMap<String, Any> {
+    private fun startVocalRemoverPlayer(audioUri: Uri) {
+        stopMusicThread = false
+        thread(start = true) {
+            var extractor: MediaExtractor? = null
+            var codec: MediaCodec? = null
+            var audioTrack: AudioTrack? = null
+
+            try {
+                extractor = MediaExtractor()
+                extractor.setDataSource(this, audioUri, null)
+
+                var trackIndex = -1
+                var format: MediaFormat? = null
+                for (i in 0 until extractor.trackCount) {
+                    val f = extractor.getTrackFormat(i)
+                    val mime = f.getString(MediaFormat.KEY_MIME) ?: ""
+                    if (mime.startsWith("audio/")) {
+                        trackIndex = i
+                        format = f
+                        break
+                    }
+                }
+                if (trackIndex < 0 || format == null) return@thread
+
+                extractor.selectTrack(trackIndex)
+                val mime = format.getString(MediaFormat.KEY_MIME)!!
+                val sampleRate = format.getInteger(MediaFormat.KEY_SAMPLE_RATE)
+                val channels = format.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
+
+                val outChannelConfig = AudioFormat.CHANNEL_OUT_STEREO
+                val minBuf = AudioTrack.getMinBufferSize(sampleRate, outChannelConfig, AudioFormat.ENCODING_PCM_16BIT)
+
+                audioTrack = AudioTrack.Builder()
+                    .setAudioAttributes(
+                        AudioAttributes.Builder()
+                            .setUsage(AudioAttributes.USAGE_MEDIA)
+                            .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                            .build()
+                    )
+                    .setAudioFormat(
+                        AudioFormat.Builder()
+                            .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                            .setSampleRate(sampleRate)
+                            .setChannelMask(outChannelConfig)
+                            .build()
+                    )
+                    .setBufferSizeInBytes(minBuf * 2)
+                    .build()
+                audioTrack.play()
+
+                codec = MediaCodec.createDecoderByType(mime)
+                codec.configure(format, null, null, 0)
+                codec.start()
+
+                val info = MediaCodec.BufferInfo()
+                var isEOS = false
+                var outShorts = ShortArray(4096)
+
+                while (!stopMusicThread) {
+                    if (!isMusicPlaying) {
+                        Thread.sleep(25)
+                        continue
+                    }
+
+                    val pendingSeek = seekTargetMs
+                    if (pendingSeek >= 0L) {
+                        extractor.seekTo(pendingSeek * 1000L, MediaExtractor.SEEK_TO_CLOSEST_SYNC)
+                        codec.flush()
+                        isEOS = false
+                        seekTargetMs = -1L
+                    }
+
+                    if (!isEOS) {
+                        val inIdx = codec.dequeueInputBuffer(5000)
+                        if (inIdx >= 0) {
+                            val inBuf = codec.getInputBuffer(inIdx)!!
+                            val sampleSize = extractor.readSampleData(inBuf, 0)
+                            if (sampleSize < 0) {
+                                codec.queueInputBuffer(inIdx, 0, 0, 0, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+                                isEOS = true
+                            } else {
+                                codec.queueInputBuffer(inIdx, 0, sampleSize, extractor.sampleTime, 0)
+                                extractor.advance()
+                            }
+                        }
+                    }
+
+                    val outIdx = codec.dequeueOutputBuffer(info, 5000)
+                    if (outIdx >= 0) {
+                        val outBuf = codec.getOutputBuffer(outIdx)!!
+                        outBuf.order(ByteOrder.LITTLE_ENDIAN)
+                        currentPositionMs = info.presentationTimeUs / 1000L
+
+                        val cut = vocalCutAmount
+                        val gain = musicGain
+                        var writeCount = 0
+
+                        while (outBuf.remaining() >= 2 * channels) {
+                            val lRaw: Float
+                            val rRaw: Float
+                            if (channels >= 2) {
+                                lRaw = outBuf.short.toFloat()
+                                rRaw = outBuf.short.toFloat()
+                                for (c in 2 until channels) {
+                                    if (outBuf.remaining() >= 2) outBuf.short
+                                }
+                            } else {
+                                val m = outBuf.short.toFloat()
+                                lRaw = m
+                                rRaw = m
+                            }
+
+                            // Center-Channel Cancellation (Total Vocal Remover)
+                            val diff = lRaw - rRaw
+                            val outL: Float
+                            val outR: Float
+                            if (cut > 0.01f && channels >= 2) {
+                                // Kompensasi volume saat cut tinggi agar musik tetap terdengar jelas
+                                val boost = 1.0f + (cut * 0.65f)
+                                outL = ((lRaw * (1.0f - cut)) + (diff * cut)) * boost * gain
+                                outR = ((rRaw * (1.0f - cut)) + ((-diff) * cut)) * boost * gain
+                            } else {
+                                outL = lRaw * gain
+                                outR = rRaw * gain
+                            }
+
+                            if (writeCount + 2 > outShorts.size) {
+                                outShorts = outShorts.copyOf(outShorts.size * 2)
+                            }
+                            outShorts[writeCount++] = outL.coerceIn(-32767f, 32767f).toInt().toShort()
+                            outShorts[writeCount++] = outR.coerceIn(-32767f, 32767f).toInt().toShort()
+                        }
+
+                        if (writeCount > 0) {
+                            audioTrack.write(outShorts, 0, writeCount)
+                        }
+
+                        codec.releaseOutputBuffer(outIdx, false)
+                        if ((info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
+                            isMusicPlaying = false
+                            break
+                        }
+                    }
+                }
+            } catch (_: Exception) {
+                isMusicPlaying = false
+            } finally {
+                stopMusicThread = true
+                isMusicPlaying = false
+                try {
+                    audioTrack?.stop()
+                    audioTrack?.release()
+                    codec?.stop()
+                    codec?.release()
+                    extractor?.release()
+                } catch (_: Exception) {}
+            }
+        }
+    }
+
+    private fun searchOnlineLyricsList(title: String, artist: String): ArrayList<HashMap<String, Any>> {
         val encTitle = URLEncoder.encode(title, "UTF-8")
         val encArtist = URLEncoder.encode(artist, "UTF-8")
         val urlStr = if (artist.isNotEmpty()) {
-            "https://lrclib.net/api/get?track_name=$encTitle&artist_name=$encArtist"
+            "https://lrclib.net/api/search?track_name=$encTitle&artist_name=$encArtist"
         } else {
-            "https://lrclib.net/api/get?track_name=$encTitle"
+            "https://lrclib.net/api/search?q=$encTitle"
         }
 
         val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
             requestMethod = "GET"
             connectTimeout = 10000
             readTimeout = 10000
-            setRequestProperty("User-Agent", "NadaKTV/1.3.0 (Android)")
+            setRequestProperty("User-Agent", "NadaKTV/1.4.0 (Android)")
         }
 
         val code = conn.responseCode
-        if (code == 404) {
-            throw Exception("Lirik tidak ditemukan. Coba periksa ejaan judul/artis.")
-        }
         if (code != 200) {
             throw Exception("Server lirik merespons kode $code")
         }
@@ -259,47 +471,29 @@ class MainActivity : FlutterActivity() {
         val body = BufferedReader(InputStreamReader(conn.inputStream)).use { it.readText() }
         conn.disconnect()
 
-        val json = JSONObject(body)
-        val syncedLrc = if (!json.isNull("syncedLyrics")) json.optString("syncedLyrics", "") else ""
-        val plainLrc = if (!json.isNull("plainLyrics")) json.optString("plainLyrics", "") else ""
-        val trackName = json.optString("trackName", title)
-        val artistName = json.optString("artistName", artist)
+        val jsonArr = JSONArray(body)
+        val results: ArrayList<HashMap<String, Any>> = ArrayList()
+        val limit = jsonArr.length().coerceAtMost(12)
+        for (i in 0 until limit) {
+            val obj = jsonArr.getJSONObject(i)
+            val synced = if (!obj.isNull("syncedLyrics")) obj.optString("syncedLyrics", "") else ""
+            val plain = if (!obj.isNull("plainLyrics")) obj.optString("plainLyrics", "") else ""
+            if (synced.isBlank() && plain.isBlank()) continue
 
-        val lines: ArrayList<HashMap<String, Any>> = ArrayList()
-        var isSynced = false
-
-        if (syncedLrc.isNotBlank()) {
-            isSynced = true
-            val parsed = parseLrcText(syncedLrc)
-            lines.addAll(parsed)
-
-            // Simpan ke file .lrc lokal
-            val safeName = "${trackName}_${artistName}".replace(Regex("[^a-zA-Z0-9_-]"), "_")
-            val lrcDir = File(getExternalFilesDir(null), "lyrics")
-            if (!lrcDir.exists()) lrcDir.mkdirs()
-            val outFile = File(lrcDir, "$safeName.lrc")
-            outFile.writeText(syncedLrc)
-        } else if (plainLrc.isNotBlank()) {
-            val rawLines = plainLrc.split("\n")
-            for (i in rawLines.indices) {
-                val txt = rawLines[i].trim()
-                if (txt.isNotEmpty()) {
-                    val item = HashMap<String, Any>()
-                    item["timeMs"] = (i * 3000L)
-                    item["text"] = txt
-                    lines.add(item)
-                }
-            }
-        } else {
-            throw Exception("Lagu ditemukan, tetapi liriknya kosong.")
+            val item = HashMap<String, Any>()
+            item["trackName"] = obj.optString("trackName", title)
+            item["artistName"] = obj.optString("artistName", artist)
+            item["albumName"] = obj.optString("albumName", "")
+            item["duration"] = obj.optDouble("duration", 0.0).toInt()
+            item["hasSynced"] = synced.isNotBlank()
+            item["syncedLyrics"] = synced
+            item["plainLyrics"] = plain
+            results.add(item)
         }
-
-        val resultMap = HashMap<String, Any>()
-        resultMap["lines"] = lines
-        resultMap["isSynced"] = isSynced
-        resultMap["trackName"] = trackName
-        resultMap["artistName"] = artistName
-        return resultMap
+        if (results.isEmpty()) {
+            throw Exception("Tidak ada lirik yang cocok ditemukan.")
+        }
+        return results
     }
 
     private fun parseLrcText(lrcContent: String): ArrayList<HashMap<String, Any>> {
@@ -340,21 +534,19 @@ class MainActivity : FlutterActivity() {
         when (requestCode) {
             REQ_AUDIO -> {
                 try {
+                    stopMusicThread = true
+                    isMusicPlaying = false
                     selectedAudioUri = uri
-                    mediaPlayer?.release()
-                    mediaPlayer = MediaPlayer().apply {
-                        setAudioAttributes(
-                            AudioAttributes.Builder()
-                                .setUsage(AudioAttributes.USAGE_MEDIA)
-                                .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
-                                .build()
-                        )
-                        setDataSource(this@MainActivity, uri)
-                        prepare()
-                    }
+                    currentPositionMs = 0L
+                    seekTargetMs = -1L
+
+                    val mmr = MediaMetadataRetriever()
+                    mmr.setDataSource(this, uri)
+                    songDurationMs = (mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 1L).coerceAtLeast(1L)
+                    mmr.release()
+
                     val title = uri.lastPathSegment?.substringAfterLast("/") ?: "Musik Karaoke"
-                    val dur = mediaPlayer?.duration ?: 1
-                    res.success(mapOf("title" to title, "duration" to dur))
+                    res.success(mapOf("title" to title, "duration" to songDurationMs.toInt()))
                 } catch (e: Exception) {
                     res.error("AUDIO_ERR", "Gagal memuat MP3: ${e.message}", null)
                 }
@@ -517,6 +709,8 @@ class MainActivity : FlutterActivity() {
         var isEOS = false
         var sawVocalEnd = false
 
+        val cut = vocalCutAmount
+
         while (!sawVocalEnd) {
             if (!isEOS) {
                 val inIdx = codec.dequeueInputBuffer(5000)
@@ -538,11 +732,15 @@ class MainActivity : FlutterActivity() {
                 val buf = codec.getOutputBuffer(outIdx)!!
                 buf.order(ByteOrder.LITTLE_ENDIAN)
                 while (buf.remaining() >= 2 * channels && !sawVocalEnd) {
-                    var musicSample = 0f
+                    var musicSample: Float
                     if (channels >= 2) {
                         val l = buf.short.toFloat()
                         val r = buf.short.toFloat()
-                        musicSample = (l + r) * 0.5f
+                        musicSample = if (cut > 0.01f) {
+                            ((l + r) * 0.5f * (1.0f - cut)) + ((l - r) * cut)
+                        } else {
+                            (l + r) * 0.5f
+                        }
                         for (c in 2 until channels) {
                             if (buf.remaining() >= 2) buf.short
                         }
@@ -635,8 +833,9 @@ class MainActivity : FlutterActivity() {
     }
 
     override fun onDestroy() {
+        stopMusicThread = true
+        isMusicPlaying = false
         isRecording = false
-        mediaPlayer?.release()
         previewPlayer?.release()
         super.onDestroy()
     }
