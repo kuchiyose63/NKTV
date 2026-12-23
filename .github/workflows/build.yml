@@ -1,7 +1,6 @@
 name: Build & Release NadaKTV (Flutter)
 
 on:
-  push:
     branches: [ main ]
   workflow_dispatch:
 
@@ -60,6 +59,14 @@ jobs:
         uses: subosito/flutter-action@v2
         with:
           channel: 'stable'
+
+      - name: Ensure Android v2 Embedding Files Exist
+        run: |
+          if [ ! -f android/settings.gradle ] && [ ! -f android/settings.gradle.kts ]; then
+            echo "Menyiapkan file android standar Flutter v2..."
+            flutter create --platforms=android --org=com.mastiwul --project-name=nadaktv /tmp/nadaktv_tpl
+            cp -rn /tmp/nadaktv_tpl/android/. android/
+          fi
 
       - name: Decode Keystore (if secret exists)
         env:
