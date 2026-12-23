@@ -36,6 +36,7 @@ import java.net.URL
 import java.net.URLEncoder
 import java.nio.ByteOrder
 import kotlin.concurrent.thread
+import kotlin.math.PI
 import kotlin.math.abs
 
 class MainActivity : FlutterActivity() {
@@ -55,7 +56,7 @@ class MainActivity : FlutterActivity() {
     @Volatile private var stopMusicThread = false
     @Volatile private var currentPositionMs: Long = 0L
     @Volatile private var seekTargetMs: Long = -1L
-    @Volatile private var vocalCutAmount: Float = 0.0f // 0.0 = Normal, 1.0 = Total Vocal Remover (L-R)
+    @Volatile private var vocalCutAmount: Float = 0.0f
     @Volatile private var musicGain: Float = 1.0f
 
     // Mic Recorder State
@@ -345,6 +346,13 @@ class MainActivity : FlutterActivity() {
                 var isEOS = false
                 var outShorts = ShortArray(4096)
 
+                // Koefisien low-pass filter (~200 Hz) untuk Bass & Kick Drum Bypass
+                val cutoffHz = 200.0
+                val dt = 1.0 / sampleRate.toDouble()
+                val rc = 1.0 / (2.0 * PI * cutoffHz)
+                val alpha = (dt / (rc + dt)).toFloat()
+                var bassState = 0f
+
                 while (!stopMusicThread) {
                     if (!isMusicPlaying) {
                         Thread.sleep(25)
@@ -357,6 +365,7 @@ class MainActivity : FlutterActivity() {
                         codec.flush()
                         isEOS = false
                         seekTargetMs = -1L
+                        bassState = 0f
                     }
 
                     if (!isEOS) {
@@ -399,15 +408,22 @@ class MainActivity : FlutterActivity() {
                                 rRaw = m
                             }
 
-                            // Center-Channel Cancellation (Total Vocal Remover)
-                            val diff = lRaw - rRaw
                             val outL: Float
                             val outR: Float
                             if (cut > 0.01f && channels >= 2) {
-                                // Kompensasi volume saat cut tinggi agar musik tetap terdengar jelas
-                                val boost = 1.0f + (cut * 0.65f)
-                                outL = ((lRaw * (1.0f - cut)) + (diff * cut)) * boost * gain
-                                outR = ((rRaw * (1.0f - cut)) + ((-diff) * cut)) * boost * gain
+                                val mid = (lRaw + rRaw) * 0.5f
+                                val side = (lRaw - rRaw) * 0.5f
+
+                                // Simpan frekuensi bass (< 200Hz) dari Mid agar bass & kick drum tetap utuh
+                                bassState += alpha * (mid - bassState)
+                                val midWithoutBass = mid - bassState
+
+                                // Hanya potong frekuensi vokal (> 200Hz) di tengah stereo
+                                val keptMid = bassState + midWithoutBass * (1.0f - cut)
+                                val boost = 1.0f + (cut * 0.45f)
+
+                                outL = (keptMid + side * boost) * gain
+                                outR = (keptMid - side * boost) * gain
                             } else {
                                 outL = lRaw * gain
                                 outR = rRaw * gain
@@ -460,7 +476,7 @@ class MainActivity : FlutterActivity() {
             requestMethod = "GET"
             connectTimeout = 10000
             readTimeout = 10000
-            setRequestProperty("User-Agent", "NadaKTV/1.4.0 (Android)")
+            setRequestProperty("User-Agent", "NadaKTV/1.5.0 (Android)")
         }
 
         val code = conn.responseCode
