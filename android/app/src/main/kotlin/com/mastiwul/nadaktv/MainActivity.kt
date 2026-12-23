@@ -25,7 +25,10 @@ import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
 import org.json.JSONArray
+import org.json.JSONObject
+import java.io.BufferedInputStream
 import java.io.BufferedReader
+import java.io.DataOutputStream
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
@@ -49,9 +52,9 @@ class MainActivity : FlutterActivity() {
 
     private var previewPlayer: MediaPlayer? = null
     private var selectedAudioUri: Uri? = null
+    private var selectedSongTitle: String = "Musik_Karaoke"
     private var songDurationMs: Long = 1L
 
-    // Real-time Vocal Remover Player State
     @Volatile private var isMusicPlaying = false
     @Volatile private var stopMusicThread = false
     @Volatile private var currentPositionMs: Long = 0L
@@ -59,7 +62,6 @@ class MainActivity : FlutterActivity() {
     @Volatile private var vocalCutAmount: Float = 0.0f
     @Volatile private var musicGain: Float = 1.0f
 
-    // Mic Recorder State
     @Volatile private var isRecording = false
     private var recordedPath: String? = null
     private var mixedPath: String? = null
@@ -68,6 +70,13 @@ class MainActivity : FlutterActivity() {
     private var noiseCutEnabled = true
     private var echoCancelEnabled = true
     private var reverbEnabled = false
+
+    private fun getInstrumentalDir(): File {
+        val base = getExternalFilesDir(Environment.DIRECTORY_MUSIC) ?: filesDir
+        val dir = File(base, "NadaKTV/Instrumental")
+        if (!dir.exists()) dir.mkdirs()
+        return dir
+    }
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
@@ -90,6 +99,107 @@ class MainActivity : FlutterActivity() {
                         addCategory(Intent.CATEGORY_OPENABLE)
                     }
                     startActivityForResult(Intent.createChooser(intent, "Pilih File Lirik (.lrc)"), REQ_LRC)
+                }
+
+                "listSavedInstrumentals" -> {
+                    try {
+                        val dir = getInstrumentalDir()
+                        val files = dir.listFiles()?.filter { it.isFile && (it.name.endsWith(".wav") || it.name.endsWith(".mp3")) }
+                            ?.sortedByDescending { it.lastModified() } ?: emptyList()
+                        val list: ArrayList<HashMap<String, Any>> = ArrayList()
+                        for (f in files) {
+                            val item = HashMap<String, Any>()
+                            item["name"] = f.name
+                            item["path"] = f.absolutePath
+                            item["sizeKb"] = (f.length() / 1024L).toInt()
+                            list.add(item)
+                        }
+                        result.success(list)
+                    } catch (e: Exception) {
+                        result.error("LIST_ERR", e.message ?: "Gagal membaca koleksi", null)
+                    }
+                }
+
+                "loadAudioFile" -> {
+                    val path = call.argument<String>("path") ?: ""
+                    val f = File(path)
+                    if (!f.exists()) {
+                        result.error("NOT_FOUND", "File tidak ditemukan", null)
+                        return@setMethodCallHandler
+                    }
+                    try {
+                        stopMusicThread = true
+                        isMusicPlaying = false
+                        selectedAudioUri = Uri.fromFile(f)
+                        selectedSongTitle = f.nameWithoutExtension
+                        currentPositionMs = 0L
+                        seekTargetMs = -1L
+
+                        val mmr = MediaMetadataRetriever()
+                        mmr.setDataSource(f.absolutePath)
+                        songDurationMs = (mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 1L).coerceAtLeast(1L)
+                        mmr.release()
+
+                        result.success(mapOf("title" to f.name, "duration" to songDurationMs.toInt()))
+                    } catch (e: Exception) {
+                        result.error("LOAD_ERR", e.message ?: "Gagal memuat file", null)
+                    }
+                }
+
+                "aiSeparateVocal" -> {
+                    val mode = call.argument<String>("mode") ?: "python"
+                    val baseUrl = (call.argument<String>("baseUrl") ?: "").trim().trimEnd('/')
+                    val hfToken = (call.argument<String>("hfToken") ?: "").trim()
+                    val audioUri = selectedAudioUri
+
+                    if (audioUri == null) {
+                        result.error("NO_AUDIO", "Pilih file MP3 terlebih dahulu", null)
+                        return@setMethodCallHandler
+                    }
+                    if (baseUrl.isEmpty() || (!baseUrl.startsWith("http://") && !baseUrl.startsWith("https://"))) {
+                        result.error("INVALID_URL", "Masukkan URL server/Space yang valid (http/https)", null)
+                        return@setMethodCallHandler
+                    }
+
+                    thread(start = true) {
+                        try {
+                            val tempInput = copyUriToTempFile(audioUri)
+                            val safeName = selectedSongTitle.replace(Regex("[^a-zA-Z0-9_-]"), "_").take(40)
+                            val outFile = File(getInstrumentalDir(), "${safeName}_karaoke_${System.currentTimeMillis() % 10000}.wav")
+
+                            if (mode == "hf") {
+                                runHfGradioSeparation(baseUrl, hfToken, tempInput, outFile)
+                            } else {
+                                runPythonFastApiSeparation(baseUrl, tempInput, outFile)
+                            }
+                            tempInput.delete()
+
+                            // Otomatis muat file hasil karaoke ke player
+                            stopMusicThread = true
+                            isMusicPlaying = false
+                            selectedAudioUri = Uri.fromFile(outFile)
+                            currentPositionMs = 0L
+                            seekTargetMs = -1L
+                            val mmr = MediaMetadataRetriever()
+                            mmr.setDataSource(outFile.absolutePath)
+                            songDurationMs = (mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 1L).coerceAtLeast(1L)
+                            mmr.release()
+
+                            runOnUiThread {
+                                result.success(
+                                    mapOf(
+                                        "title" to outFile.name,
+                                        "path" to outFile.absolutePath,
+                                        "duration" to songDurationMs.toInt()
+                                    )
+                                )
+                            }
+                        } catch (e: Exception) {
+                            runOnUiThread {
+                                result.error("AI_ERR", e.message ?: "Gagal memproses AI Vocal Remover", null)
+                            }
+                        }
+                    }
                 }
 
                 "searchLyricsList" -> {
@@ -288,6 +398,161 @@ class MainActivity : FlutterActivity() {
         }
     }
 
+    private fun copyUriToTempFile(uri: Uri): File {
+        val temp = File(cacheDir, "ai_input_${System.currentTimeMillis()}.mp3")
+        contentResolver.openInputStream(uri)?.use { input ->
+            FileOutputStream(temp).use { output ->
+                input.copyTo(output)
+            }
+        } ?: throw Exception("Gagal membaca file audio lokal")
+        return temp
+    }
+
+    // METODE B: Self-Hosted Python FastAPI + Demucs (/separate)
+    private fun runPythonFastApiSeparation(baseUrl: String, inputFile: File, outFile: File) {
+        val endpoint = if (baseUrl.endsWith("/separate")) baseUrl else "$baseUrl/separate"
+        val boundary = "----NadaKTVBoundary${System.currentTimeMillis()}"
+        val conn = (URL(endpoint).openConnection() as HttpURLConnection).apply {
+            requestMethod = "POST"
+            doOutput = true
+            connectTimeout = 20000
+            readTimeout = 300000
+            setRequestProperty("Content-Type", "multipart/form-data; boundary=$boundary")
+        }
+
+        DataOutputStream(conn.outputStream).use { dos ->
+            dos.writeBytes("--$boundary\r\n")
+            dos.writeBytes("Content-Disposition: form-data; name=\"file\"; filename=\"${inputFile.name}\"\r\n")
+            dos.writeBytes("Content-Type: audio/mpeg\r\n\r\n")
+            FileInputStream(inputFile).use { fis ->
+                val buf = ByteArray(8192)
+                var read: Int
+                while (fis.read(buf).also { read = it } != -1) {
+                    dos.write(buf, 0, read)
+                }
+            }
+            dos.writeBytes("\r\n--$boundary--\r\n")
+            dos.flush()
+        }
+
+        val code = conn.responseCode
+        if (code != 200) {
+            throw Exception("Server Python merespons kode $code")
+        }
+        BufferedInputStream(conn.inputStream).use { input ->
+            FileOutputStream(outFile).use { output ->
+                input.copyTo(output)
+            }
+        }
+        conn.disconnect()
+    }
+
+    // METODE A: Hugging Face Space (Gradio API 2-Step Queue)
+    private fun runHfGradioSeparation(baseUrl: String, hfToken: String, inputFile: File, outFile: File) {
+        // 1. Upload file ke /gradio_api/upload
+        val boundary = "----NadaKTVHF${System.currentTimeMillis()}"
+        val uploadConn = (URL("$baseUrl/gradio_api/upload").openConnection() as HttpURLConnection).apply {
+            requestMethod = "POST"
+            doOutput = true
+            connectTimeout = 20000
+            readTimeout = 120000
+            setRequestProperty("Content-Type", "multipart/form-data; boundary=$boundary")
+            if (hfToken.isNotEmpty()) setRequestProperty("Authorization", "Bearer $hfToken")
+        }
+
+        DataOutputStream(uploadConn.outputStream).use { dos ->
+            dos.writeBytes("--$boundary\r\n")
+            dos.writeBytes("Content-Disposition: form-data; name=\"files\"; filename=\"${inputFile.name}\"\r\n")
+            dos.writeBytes("Content-Type: audio/mpeg\r\n\r\n")
+            FileInputStream(inputFile).use { fis ->
+                val buf = ByteArray(8192)
+                var read: Int
+                while (fis.read(buf).also { read = it } != -1) {
+                    dos.write(buf, 0, read)
+                }
+            }
+            dos.writeBytes("\r\n--$boundary--\r\n")
+            dos.flush()
+        }
+
+        if (uploadConn.responseCode !in 200..299) {
+            throw Exception("Gagal upload ke HF Space (HTTP ${uploadConn.responseCode})")
+        }
+        val uploadResp = BufferedReader(InputStreamReader(uploadConn.inputStream)).use { it.readText() }
+        uploadConn.disconnect()
+        val uploadedPath = JSONArray(uploadResp).getString(0)
+
+        // 2. Kirim job ke /gradio_api/call/predict
+        val callConn = (URL("$baseUrl/gradio_api/call/predict").openConnection() as HttpURLConnection).apply {
+            requestMethod = "POST"
+            doOutput = true
+            connectTimeout = 20000
+            readTimeout = 60000
+            setRequestProperty("Content-Type", "application/json")
+            if (hfToken.isNotEmpty()) setRequestProperty("Authorization", "Bearer $hfToken")
+        }
+        val payload = JSONObject().apply {
+            put("data", JSONArray().put(JSONObject().put("path", uploadedPath)))
+        }
+        callConn.outputStream.use { it.write(payload.toString().toByteArray()) }
+
+        if (callConn.responseCode !in 200..299) {
+            throw Exception("Gagal memulai antrean HF Gradio (HTTP ${callConn.responseCode})")
+        }
+        val callResp = BufferedReader(InputStreamReader(callConn.inputStream)).use { it.readText() }
+        callConn.disconnect()
+        val eventId = JSONObject(callResp).getString("event_id")
+
+        // 3. Tunggu SSE result dari /gradio_api/call/predict/{eventId}
+        val sseConn = (URL("$baseUrl/gradio_api/call/predict/$eventId").openConnection() as HttpURLConnection).apply {
+            requestMethod = "GET"
+            connectTimeout = 20000
+            readTimeout = 300000
+            if (hfToken.isNotEmpty()) setRequestProperty("Authorization", "Bearer $hfToken")
+        }
+        if (sseConn.responseCode !in 200..299) {
+            throw Exception("Antrean HF gagal (HTTP ${sseConn.responseCode})")
+        }
+
+        var resultUrl: String? = null
+        BufferedReader(InputStreamReader(sseConn.inputStream)).use { reader ->
+            var line: String?
+            while (reader.readLine().also { line = it } != null) {
+                val l = line!!.trim()
+                if (l.startsWith("data:")) {
+                    val dataStr = l.removePrefix("data:").trim()
+                    if (dataStr.startsWith("[")) {
+                        val arr = JSONArray(dataStr)
+                        if (arr.length() > 0) {
+                            val first = arr.getJSONObject(0)
+                            if (first.has("url")) {
+                                resultUrl = first.getString("url")
+                            } else if (first.has("path")) {
+                                resultUrl = "$baseUrl/gradio_api/file=${first.getString("path")}"
+                            }
+                            break
+                        }
+                    }
+                }
+            }
+        }
+        sseConn.disconnect()
+
+        val finalUrl = resultUrl ?: throw Exception("HF Space tidak mengembalikan URL file instrumental.")
+        val dlConn = (URL(finalUrl).openConnection() as HttpURLConnection).apply {
+            requestMethod = "GET"
+            connectTimeout = 20000
+            readTimeout = 120000
+            if (hfToken.isNotEmpty()) setRequestProperty("Authorization", "Bearer $hfToken")
+        }
+        BufferedInputStream(dlConn.inputStream).use { input ->
+            FileOutputStream(outFile).use { output ->
+                input.copyTo(output)
+            }
+        }
+        dlConn.disconnect()
+    }
+
     private fun startVocalRemoverPlayer(audioUri: Uri) {
         stopMusicThread = false
         thread(start = true) {
@@ -346,7 +611,6 @@ class MainActivity : FlutterActivity() {
                 var isEOS = false
                 var outShorts = ShortArray(4096)
 
-                // Koefisien low-pass filter (~200 Hz) untuk Bass & Kick Drum Bypass
                 val cutoffHz = 200.0
                 val dt = 1.0 / sampleRate.toDouble()
                 val rc = 1.0 / (2.0 * PI * cutoffHz)
@@ -413,15 +677,10 @@ class MainActivity : FlutterActivity() {
                             if (cut > 0.01f && channels >= 2) {
                                 val mid = (lRaw + rRaw) * 0.5f
                                 val side = (lRaw - rRaw) * 0.5f
-
-                                // Simpan frekuensi bass (< 200Hz) dari Mid agar bass & kick drum tetap utuh
                                 bassState += alpha * (mid - bassState)
                                 val midWithoutBass = mid - bassState
-
-                                // Hanya potong frekuensi vokal (> 200Hz) di tengah stereo
                                 val keptMid = bassState + midWithoutBass * (1.0f - cut)
                                 val boost = 1.0f + (cut * 0.45f)
-
                                 outL = (keptMid + side * boost) * gain
                                 outR = (keptMid - side * boost) * gain
                             } else {
@@ -476,7 +735,7 @@ class MainActivity : FlutterActivity() {
             requestMethod = "GET"
             connectTimeout = 10000
             readTimeout = 10000
-            setRequestProperty("User-Agent", "NadaKTV/1.5.0 (Android)")
+            setRequestProperty("User-Agent", "NadaKTV/1.6.0 (Android)")
         }
 
         val code = conn.responseCode
@@ -562,6 +821,7 @@ class MainActivity : FlutterActivity() {
                     mmr.release()
 
                     val title = uri.lastPathSegment?.substringAfterLast("/") ?: "Musik Karaoke"
+                    selectedSongTitle = title
                     res.success(mapOf("title" to title, "duration" to songDurationMs.toInt()))
                 } catch (e: Exception) {
                     res.error("AUDIO_ERR", "Gagal memuat MP3: ${e.message}", null)
@@ -725,8 +985,6 @@ class MainActivity : FlutterActivity() {
         var isEOS = false
         var sawVocalEnd = false
 
-        val cut = vocalCutAmount
-
         while (!sawVocalEnd) {
             if (!isEOS) {
                 val inIdx = codec.dequeueInputBuffer(5000)
@@ -748,20 +1006,15 @@ class MainActivity : FlutterActivity() {
                 val buf = codec.getOutputBuffer(outIdx)!!
                 buf.order(ByteOrder.LITTLE_ENDIAN)
                 while (buf.remaining() >= 2 * channels && !sawVocalEnd) {
-                    var musicSample: Float
-                    if (channels >= 2) {
+                    val musicSample: Float = if (channels >= 2) {
                         val l = buf.short.toFloat()
                         val r = buf.short.toFloat()
-                        musicSample = if (cut > 0.01f) {
-                            ((l + r) * 0.5f * (1.0f - cut)) + ((l - r) * cut)
-                        } else {
-                            (l + r) * 0.5f
-                        }
                         for (c in 2 until channels) {
                             if (buf.remaining() >= 2) buf.short
                         }
+                        (l + r) * 0.5f
                     } else {
-                        musicSample = buf.short.toFloat()
+                        buf.short.toFloat()
                     }
 
                     val vRead = vocalIn.read(vocalBytes)
