@@ -13,8 +13,6 @@ import android.media.audiofx.AcousticEchoCanceler
 import android.media.audiofx.AutomaticGainControl
 import android.media.audiofx.NoiseSuppressor
 import android.net.Uri
-import android.os.Handler
-import android.os.Looper
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 import io.flutter.embedding.android.FlutterActivity
@@ -35,7 +33,6 @@ class MainActivity : FlutterActivity() {
     private val REQ_MIC_PERM = 2001
 
     private var pendingResult: MethodChannel.Result? = null
-    private var mainHandler = Handler(Looper.getMainLooper())
 
     private var mediaPlayer: MediaPlayer? = null
     private var previewPlayer: MediaPlayer? = null
@@ -94,7 +91,15 @@ class MainActivity : FlutterActivity() {
                 "getMusicState" -> {
                     val mp = mediaPlayer
                     if (mp == null) {
-                        result.success(mapOf("isPlaying" to false, "position" to 0, "duration" to 1, "micLevel" to currentMicLevel, "isRecording" to isRecording))
+                        result.success(
+                            mapOf(
+                                "isPlaying" to false,
+                                "position" to 0,
+                                "duration" to 1,
+                                "micLevel" to currentMicLevel,
+                                "isRecording" to isRecording
+                            )
+                        )
                     } else {
                         result.success(
                             mapOf(
@@ -120,10 +125,21 @@ class MainActivity : FlutterActivity() {
                         isRecording = false
                         result.success(mapOf("recording" to false, "path" to (recordedPath ?: "")))
                     } else {
-                        val hasPerm = ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+                        val hasPerm = ContextCompat.checkSelfPermission(
+                            this,
+                            Manifest.permission.RECORD_AUDIO
+                        ) == PackageManager.PERMISSION_GRANTED
                         if (!hasPerm) {
-                            ActivityCompat.requestPermissions(this, arrayOf(Manifest.permission.RECORD_AUDIO), REQ_MIC_PERM)
-                            result.error("PERM_REQUIRED", "Izinkan akses mikrofon terlebih dahulu, lalu tekan rekam lagi", null)
+                            ActivityCompat.requestPermissions(
+                                this,
+                                arrayOf(Manifest.permission.RECORD_AUDIO),
+                                REQ_MIC_PERM
+                            )
+                            result.error(
+                                "PERM_REQUIRED",
+                                "Izinkan akses mikrofon terlebih dahulu, lalu tekan rekam lagi",
+                                null
+                            )
                         } else {
                             startProMicRecording()
                             result.success(mapOf("recording" to true, "path" to (recordedPath ?: "")))
@@ -198,7 +214,7 @@ class MainActivity : FlutterActivity() {
 
             REQ_LRC -> {
                 try {
-                    val lines = mutableListOf>()
+                    val lines: ArrayList<HashMap<String, Any>> = ArrayList()
                     contentResolver.openInputStream(uri)?.use { stream ->
                         BufferedReader(InputStreamReader(stream)).forEachLine { line ->
                             val regex = Regex("\\[(\\d{2}):(\\d{2})\\.(\\d{2,3})](.*)")
@@ -211,12 +227,16 @@ class MainActivity : FlutterActivity() {
                                 val timeMs = (min * 60 + sec) * 1000 + ms
                                 val text = match.groupValues[4].trim()
                                 if (text.isNotEmpty()) {
-                                    lines.add(mapOf("timeMs" to timeMs, "text" to text))
+                                    val item = HashMap<String, Any>()
+                                    item["timeMs"] = timeMs
+                                    item["text"] = text
+                                    lines.add(item)
                                 }
                             }
                         }
                     }
-                    res.success(lines.sortedBy { (it["timeMs"] as Long) })
+                    lines.sortBy { it["timeMs"] as Long }
+                    res.success(lines)
                 } catch (e: Exception) {
                     res.error("LRC_ERR", "Gagal membaca LRC: ${e.message}", null)
                 }
@@ -242,7 +262,6 @@ class MainActivity : FlutterActivity() {
             var agc: AutomaticGainControl? = null
 
             try {
-                // VOICE_COMMUNICATION mengaktifkan optimasi mic HP langsung tanpa earphone
                 recorder = AudioRecord(
                     MediaRecorder.AudioSource.VOICE_COMMUNICATION,
                     sampleRate,
@@ -281,7 +300,6 @@ class MainActivity : FlutterActivity() {
                     if (read > 0) {
                         var peak = 0
                         for (i in 0 until read) {
-                            // High-pass filter 80Hz untuk memotong suara angin/blub
                             val raw = buffer[i].toFloat()
                             val filtered = 0.99f * (prevOutput + raw - prevInput)
                             prevInput = raw
@@ -295,7 +313,6 @@ class MainActivity : FlutterActivity() {
                                 echoIndex = (echoIndex + 1) % delaySamples
                             }
 
-                            // Soft limiter agar suara nada tinggi tidak pecah
                             val clamped = processed.coerceIn(-32767f, 32767f).toInt().toShort()
                             if (abs(clamped.toInt()) > peak) peak = abs(clamped.toInt())
 
@@ -353,19 +370,23 @@ class MainActivity : FlutterActivity() {
         val totalDataLen = totalAudioLen + 36
         RandomAccessFile(file, "rw").use { raf ->
             raf.seek(4)
-            raf.write(byteArrayOf(
-                (totalDataLen and 0xff).toByte(),
-                ((totalDataLen shr 8) and 0xff).toByte(),
-                ((totalDataLen shr 16) and 0xff).toByte(),
-                ((totalDataLen shr 24) and 0xff).toByte()
-            ))
+            raf.write(
+                byteArrayOf(
+                    (totalDataLen and 0xff).toByte(),
+                    ((totalDataLen shr 8) and 0xff).toByte(),
+                    ((totalDataLen shr 16) and 0xff).toByte(),
+                    ((totalDataLen shr 24) and 0xff).toByte()
+                )
+            )
             raf.seek(40)
-            raf.write(byteArrayOf(
-                (totalAudioLen and 0xff).toByte(),
-                ((totalAudioLen shr 8) and 0xff).toByte(),
-                ((totalAudioLen shr 16) and 0xff).toByte(),
-                ((totalAudioLen shr 24) and 0xff).toByte()
-            ))
+            raf.write(
+                byteArrayOf(
+                    (totalAudioLen and 0xff).toByte(),
+                    ((totalAudioLen shr 8) and 0xff).toByte(),
+                    ((totalAudioLen shr 16) and 0xff).toByte(),
+                    ((totalAudioLen shr 24) and 0xff).toByte()
+                )
+            )
         }
     }
 
