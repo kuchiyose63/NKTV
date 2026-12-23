@@ -18,10 +18,14 @@ class LyricLine {
   const LyricLine(this.timeMs, this.text);
 }
 
-const String appVersionName = String.fromEnvironment('APP_VERSION', defaultValue: '1.3.0');
-const String appVersionCode = String.fromEnvironment('APP_CODE', defaultValue: '4');
+const String appVersionName = String.fromEnvironment('APP_VERSION', defaultValue: '1.4.0');
+const String appVersionCode = String.fromEnvironment('APP_CODE', defaultValue: '5');
 
 const List<VersionEntry> versionHistory = [
+  VersionEntry(
+    '1.4.0',
+    'Tahap 5: Daftar preview hasil pencarian lirik online sebelum download, dan Real-Time Total Vocal Remover (Center-Channel Cancellation L-R) langsung pada pemutaran MP3.',
+  ),
   VersionEntry(
     '1.3.0',
     'Tahap 4: Cari & Download lirik online (.lrc tersinkronisasi) langsung berdasarkan Judul & Artis via LRCLIB API.',
@@ -82,7 +86,9 @@ class _NadaKtvHomeState extends State<NadaKtvHome> {
   int _durationMs = 1;
   double _micLevel = 0.0;
 
-  double _musicVol = 0.7;
+  // Real-time Vocal Remover (0.0 = Normal, 1.0 = Total Vocal Cut)
+  double _vocalCut = 0.0;
+  double _musicVol = 0.8;
   double _vocalVol = 1.0;
 
   bool _noiseCut = true;
@@ -168,6 +174,13 @@ class _NadaKtvHomeState extends State<NadaKtvHome> {
     } catch (_) {}
   }
 
+  Future<void> _setVocalCut(double val) async {
+    setState(() => _vocalCut = val);
+    try {
+      await _channel.invokeMethod('setVocalRemover', {'vocalCut': val});
+    } catch (_) {}
+  }
+
   Future<void> _pickAudio() async {
     try {
       final res = await _channel.invokeMapMethod<String, dynamic>('pickAudio');
@@ -244,8 +257,8 @@ class _NadaKtvHomeState extends State<NadaKtvHome> {
           ),
           FilledButton.icon(
             onPressed: () => Navigator.pop(ctx, true),
-            icon: const Icon(Icons.download, size: 18),
-            label: const Text('Download'),
+            icon: const Icon(Icons.search, size: 18),
+            label: const Text('Cari'),
           ),
         ],
       ),
@@ -261,32 +274,106 @@ class _NadaKtvHomeState extends State<NadaKtvHome> {
 
     setState(() => _isSearchingLrc = true);
     try {
-      final res = await _channel.invokeMapMethod<String, dynamic>('searchDownloadLrc', {
+      final rawResults = await _channel.invokeMethod<List<dynamic>>('searchLyricsList', {
         'title': title,
         'artist': artist,
       });
-      if (res != null && mounted) {
-        final rawList = res['lines'] as List<dynamic>? ?? [];
-        final isSynced = res['isSynced'] as bool? ?? false;
-        final trackName = res['trackName'] as String? ?? title;
-        final artistName = res['artistName'] as String? ?? artist;
+      if (!mounted) return;
+      final results = (rawResults ?? []).map((e) => Map<String, dynamic>.from(e as Map)).toList();
+      if (results.isEmpty) {
+        _showSnack('Tidak ada hasil ditemukan');
+        return;
+      }
 
+      // Tampilkan daftar pilihan agar user bisa memastikan lagu yang benar
+      final chosen = await showModalBottomSheet>(
+        context: context,
+        backgroundColor: const Color(0xFF1A0B2E),
+        isScrollControlled: true,
+        shape: const RoundedRectangleBorder(
+          borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
+        ),
+        builder: (ctx) => DraggableScrollableSheet(
+          expand: false,
+          initialChildSize: 0.6,
+          maxChildSize: 0.9,
+          builder: (_, ctrl) => Column(
+            children: [
+              const Padding(
+                padding: EdgeInsets.all(14),
+                child: Text(
+                  'Pilih Lirik yang Benar',
+                  style: TextStyle(color: Colors.white, fontWeight: FontWeight.bold, fontSize: 16),
+                ),
+              ),
+              const Divider(height: 1, color: Colors.white12),
+              Expanded(
+                child: ListView.separated(
+                  controller: ctrl,
+                  itemCount: results.length,
+                  separatorBuilder: (_, __) => const Divider(height: 1, color: Colors.white10),
+                  itemBuilder: (_, i) {
+                    final item = results[i];
+                    final tName = item['trackName'] as String? ?? '-';
+                    final aName = item['artistName'] as String? ?? '-';
+                    final durSec = (item['duration'] as num?)?.toInt() ?? 0;
+                    final hasSynced = item['hasSynced'] as bool? ?? false;
+                    final durStr = durSec > 0 ? _formatTime(durSec * 1000) : '--:--';
+
+                    return ListTile(
+                      title: Text(tName, style: const TextStyle(color: Colors.white, fontWeight: FontWeight.w600)),
+                      subtitle: Text('$aName • $durStr', style: const TextStyle(color: Colors.white70, fontSize: 12)),
+                      trailing: Container(
+                        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                        decoration: BoxDecoration(
+                          color: hasSynced ? const Color(0xFF00E5FF).withValues(alpha: 0.2) : Colors.white12,
+                          borderRadius: BorderRadius.circular(8),
+                        ),
+                        child: Text(
+                          hasSynced ? 'LRC' : 'TXT',
+                          style: TextStyle(
+                            color: hasSynced ? const Color(0xFF00E5FF) : Colors.white70,
+                            fontSize: 11,
+                            fontWeight: FontWeight.bold,
+                          ),
+                        ),
+                      ),
+                      onTap: () => Navigator.pop(ctx, item),
+                    );
+                  },
+                ),
+              ),
+            ],
+          ),
+        ),
+      );
+
+      if (chosen == null || !mounted) return;
+
+      final applied = await _channel.invokeMapMethod<String, dynamic>('applySelectedLrc', {
+        'syncedLyrics': chosen['syncedLyrics'] ?? '',
+        'plainLyrics': chosen['plainLyrics'] ?? '',
+        'trackName': chosen['trackName'] ?? title,
+        'artistName': chosen['artistName'] ?? artist,
+      });
+
+      if (applied != null && mounted) {
+        final rawList = applied['lines'] as List<dynamic>? ?? [];
+        final isSynced = applied['isSynced'] as bool? ?? false;
         final parsed = rawList.map((e) {
           final m = Map<String, dynamic>.from(e as Map);
           return LyricLine((m['timeMs'] as num).toInt(), m['text'] as String);
         }).toList();
-
         if (parsed.isNotEmpty) {
           setState(() {
             _lyrics = parsed;
             _lastActiveIndex = -1;
           });
-          final modeLabel = isSynced ? 'Synced .LRC' : 'Plain Text';
-          _showSnack('Berhasil ($modeLabel): $trackName - $artistName (${parsed.length} baris)');
+          _showSnack('Dimuat (${isSynced ? "Synced .LRC" : "Plain Text"}): ${chosen['trackName']} (${parsed.length} baris)');
         }
       }
     } on PlatformException catch (e) {
-      _showSnack(e.message ?? 'Gagal mengunduh lirik online');
+      _showSnack(e.message ?? 'Gagal mencari lirik online');
     } finally {
       if (mounted) setState(() => _isSearchingLrc = false);
     }
@@ -456,12 +543,44 @@ class _NadaKtvHomeState extends State<NadaKtvHome> {
                   onPressed: _isSearchingLrc ? null : _showSearchLyricsDialog,
                   icon: _isSearchingLrc
                       ? const SizedBox(width: 14, height: 14, child: CircularProgressIndicator(strokeWidth: 2))
-                      : const Icon(Icons.cloud_download, size: 17),
+                      : const Icon(Icons.search, size: 17),
                   label: const Text('Cari Lirik', style: TextStyle(fontSize: 12)),
                 ),
               ],
             ),
             const SizedBox(height: 6),
+            // Real-Time Total Vocal Remover Control
+            Row(
+              children: [
+                const Icon(Icons.voice_over_off, size: 16, color: Color(0xFF00E5FF)),
+                const SizedBox(width: 6),
+                Text(
+                  'Vocal Cut ${(_vocalCut * 100).toInt()}%',
+                  style: const TextStyle(color: Color(0xFF00E5FF), fontSize: 11, fontWeight: FontWeight.bold),
+                ),
+                Expanded(
+                  child: Slider(
+                    value: _vocalCut,
+                    min: 0.0,
+                    max: 1.0,
+                    activeColor: const Color(0xFF00E5FF),
+                    onChanged: _setVocalCut,
+                  ),
+                ),
+                TextButton(
+                  style: TextButton.styleFrom(padding: const EdgeInsets.symmetric(horizontal: 6)),
+                  onPressed: () => _setVocalCut(_vocalCut >= 0.99 ? 0.0 : 1.0),
+                  child: Text(
+                    _vocalCut >= 0.99 ? 'ON' : 'OFF',
+                    style: TextStyle(
+                      color: _vocalCut >= 0.99 ? const Color(0xFF00E5FF) : Colors.white54,
+                      fontSize: 11,
+                      fontWeight: FontWeight.bold,
+                    ),
+                  ),
+                ),
+              ],
+            ),
             Wrap(
               spacing: 6,
               alignment: WrapAlignment.center,
@@ -492,7 +611,7 @@ class _NadaKtvHomeState extends State<NadaKtvHome> {
                 minHeight: 5,
               ),
             ],
-            const SizedBox(height: 10),
+            const SizedBox(height: 8),
             Expanded(
               child: Container(
                 width: double.infinity,
@@ -523,29 +642,6 @@ class _NadaKtvHomeState extends State<NadaKtvHome> {
               ),
             ),
             const SizedBox(height: 6),
-            if (_hasRecording && !_isRecording)
-              Row(
-                children: [
-                  const Text('Musik', style: TextStyle(fontSize: 11, color: Colors.white70)),
-                  Expanded(
-                    child: Slider(
-                      value: _musicVol,
-                      min: 0.0,
-                      max: 1.5,
-                      onChanged: (v) => setState(() => _musicVol = v),
-                    ),
-                  ),
-                  const Text('Vokal', style: TextStyle(fontSize: 11, color: Colors.white70)),
-                  Expanded(
-                    child: Slider(
-                      value: _vocalVol,
-                      min: 0.0,
-                      max: 2.0,
-                      onChanged: (v) => setState(() => _vocalVol = v),
-                    ),
-                  ),
-                ],
-              ),
             Slider(
               value: _positionMs.toDouble().clamp(0, _durationMs.toDouble()),
               min: 0,
