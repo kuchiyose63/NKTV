@@ -18,10 +18,14 @@ class LyricLine {
   const LyricLine(this.timeMs, this.text);
 }
 
-const String appVersionName = String.fromEnvironment('APP_VERSION', defaultValue: '1.1.0');
-const String appVersionCode = String.fromEnvironment('APP_CODE', defaultValue: '2');
+const String appVersionName = String.fromEnvironment('APP_VERSION', defaultValue: '1.2.0');
+const String appVersionCode = String.fromEnvironment('APP_CODE', defaultValue: '3');
 
 const List<VersionEntry> versionHistory = [
+  VersionEntry(
+    '1.2.0',
+    'Tahap 3: Fitur Mix & Simpan (gabung vokal + musik MP3 jadi 1 file WAV), slider volume musik/vokal, dan pengaman otomatis proguard-rules.pro untuk R8.',
+  ),
   VersionEntry(
     '1.1.0',
     'Tahap 2: Pemutar MP3, lirik .lrc tersinkronisasi, dan perekam mic HP tanpa earphone (AEC + Noise Cut + High-pass filter + Reverb tipis) via MethodChannel Kotlin.',
@@ -67,12 +71,15 @@ class _NadaKtvHomeState extends State<NadaKtvHome> {
   bool _isRecording = false;
   bool _isPlayingPreview = false;
   bool _hasRecording = false;
+  bool _isMixing = false;
 
   int _positionMs = 0;
   int _durationMs = 1;
   double _micLevel = 0.0;
 
-  // Pengaturan mic HP tanpa earphone
+  double _musicVol = 0.7;
+  double _vocalVol = 1.0;
+
   bool _noiseCut = true;
   bool _echoCancel = true;
   bool _reverb = false;
@@ -211,7 +218,7 @@ class _NadaKtvHomeState extends State<NadaKtvHome> {
           _isRecording = rec;
           if (!rec) _hasRecording = true;
         });
-        if (!rec) _showSnack('Rekaman vokal selesai! Tekan tombol Headphone untuk memutar.');
+        if (!rec) _showSnack('Rekaman vokal selesai! Bisa langsung Mix atau Putar.');
       }
     } on PlatformException catch (e) {
       _showSnack(e.message ?? 'Gagal mengakses mikrofon');
@@ -224,6 +231,21 @@ class _NadaKtvHomeState extends State<NadaKtvHome> {
       if (playing != null && mounted) setState(() => _isPlayingPreview = playing);
     } on PlatformException catch (e) {
       _showSnack(e.message ?? 'Belum ada rekaman vokal');
+    }
+  }
+
+  Future<void> _mixKaraoke() async {
+    setState(() => _isMixing = true);
+    try {
+      final outPath = await _channel.invokeMethod<String>('mixKaraoke', {
+        'musicVol': _musicVol,
+        'vocalVol': _vocalVol,
+      });
+      _showSnack('Mix selesai! Disimpan di: $outPath');
+    } on PlatformException catch (e) {
+      _showSnack(e.message ?? 'Gagal menggabungkan audio');
+    } finally {
+      if (mounted) setState(() => _isMixing = false);
     }
   }
 
@@ -321,7 +343,7 @@ class _NadaKtvHomeState extends State<NadaKtvHome> {
               overflow: TextOverflow.ellipsis,
               style: const TextStyle(color: Colors.white70, fontSize: 13),
             ),
-            const SizedBox(height: 10),
+            const SizedBox(height: 8),
             Row(
               mainAxisAlignment: MainAxisAlignment.center,
               children: [
@@ -338,8 +360,7 @@ class _NadaKtvHomeState extends State<NadaKtvHome> {
                 ),
               ],
             ),
-            const SizedBox(height: 8),
-            // Filterchip optimasi mic HP tanpa earphone
+            const SizedBox(height: 6),
             Wrap(
               spacing: 6,
               alignment: WrapAlignment.center,
@@ -370,8 +391,7 @@ class _NadaKtvHomeState extends State<NadaKtvHome> {
                 minHeight: 5,
               ),
             ],
-            const SizedBox(height: 12),
-            // Area Lirik Berjalan
+            const SizedBox(height: 10),
             Expanded(
               child: Container(
                 width: double.infinity,
@@ -401,7 +421,31 @@ class _NadaKtvHomeState extends State<NadaKtvHome> {
                 ),
               ),
             ),
-            const SizedBox(height: 8),
+            const SizedBox(height: 6),
+            // Kontrol volume mixing
+            if (_hasRecording && !_isRecording)
+              Row(
+                children: [
+                  const Text('Musik', style: TextStyle(fontSize: 11, color: Colors.white70)),
+                  Expanded(
+                    child: Slider(
+                      value: _musicVol,
+                      min: 0.0,
+                      max: 1.5,
+                      onChanged: (v) => setState(() => _musicVol = v),
+                    ),
+                  ),
+                  const Text('Vokal', style: TextStyle(fontSize: 11, color: Colors.white70)),
+                  Expanded(
+                    child: Slider(
+                      value: _vocalVol,
+                      min: 0.0,
+                      max: 2.0,
+                      onChanged: (v) => setState(() => _vocalVol = v),
+                    ),
+                  ),
+                ],
+              ),
             Slider(
               value: _positionMs.toDouble().clamp(0, _durationMs.toDouble()),
               min: 0,
@@ -421,7 +465,7 @@ class _NadaKtvHomeState extends State<NadaKtvHome> {
                 ],
               ),
             ),
-            const SizedBox(height: 10),
+            const SizedBox(height: 8),
             Row(
               mainAxisAlignment: MainAxisAlignment.center,
               children: [
@@ -431,14 +475,27 @@ class _NadaKtvHomeState extends State<NadaKtvHome> {
                   onPressed: _togglePlayPause,
                   child: Icon(_isPlaying ? Icons.pause : Icons.play_arrow, color: Colors.white),
                 ),
-                const SizedBox(width: 20),
+                const SizedBox(width: 14),
                 FloatingActionButton(
                   heroTag: 'rec',
                   backgroundColor: _isRecording ? Colors.red : const Color(0xFF2E2E3E),
                   onPressed: _toggleRecord,
                   child: Icon(_isRecording ? Icons.stop : Icons.mic, color: Colors.white),
                 ),
-                const SizedBox(width: 20),
+                const SizedBox(width: 14),
+                FloatingActionButton(
+                  heroTag: 'mix',
+                  backgroundColor: _hasRecording ? const Color(0xFFFF6D00) : const Color(0xFF1E1E28),
+                  onPressed: (_hasRecording && !_isMixing) ? _mixKaraoke : null,
+                  child: _isMixing
+                      ? const SizedBox(
+                          width: 22,
+                          height: 22,
+                          child: CircularProgressIndicator(color: Colors.white, strokeWidth: 2),
+                        )
+                      : const Icon(Icons.multitrack_audio, color: Colors.white),
+                ),
+                const SizedBox(width: 14),
                 FloatingActionButton(
                   heroTag: 'preview',
                   backgroundColor: _hasRecording ? const Color(0xFF00897B) : const Color(0xFF1E1E28),
