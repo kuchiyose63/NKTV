@@ -18,10 +18,14 @@ class LyricLine {
   const LyricLine(this.timeMs, this.text);
 }
 
-const String appVersionName = String.fromEnvironment('APP_VERSION', defaultValue: '1.6.0');
-const String appVersionCode = String.fromEnvironment('APP_CODE', defaultValue: '7');
+const String appVersionName = String.fromEnvironment('APP_VERSION', defaultValue: '1.7.0');
+const String appVersionCode = String.fromEnvironment('APP_CODE', defaultValue: '8');
 
 const List<VersionEntry> versionHistory = [
+  VersionEntry(
+    '1.7.0',
+    'Tahap 8: In-App WebView Vocal Remover (vocalremover.org) dengan auto-download ke Koleksi Offline tanpa keluar aplikasi.',
+  ),
   VersionEntry(
     '1.6.0',
     'Tahap 7: Dual-method AI Vocal Remover (Hugging Face Gradio Queue & Self-Hosted Python FastAPI Demucs), simpan permanen offline, dan menu Koleksi Lagu Karaoke.',
@@ -91,8 +95,7 @@ class _NadaKtvHomeState extends State<NadaKtvHome> {
   bool _isSearchingLrc = false;
   bool _isAiProcessing = false;
 
-  // Konfigurasi AI Vocal Remover tersimpan di memori sesi
-  String _aiMode = 'hf'; // 'hf' atau 'python'
+  String _aiMode = 'hf';
   String _aiBaseUrl = '';
   String _hfToken = '';
 
@@ -227,6 +230,23 @@ class _NadaKtvHomeState extends State<NadaKtvHome> {
       }
     } on PlatformException catch (e) {
       _showSnack(e.message ?? 'Gagal membaca file LRC');
+    }
+  }
+
+  Future<void> _openWebVocalRemover() async {
+    try {
+      final res = await _channel.invokeMapMethod<String, dynamic>('openWebVocalRemover');
+      if (res != null && mounted) {
+        setState(() {
+          _songTitle = res['title'] as String? ?? 'Web Instrumental';
+          _durationMs = ((res['duration'] as num?)?.toInt() ?? 1).clamp(1, 99999999);
+          _positionMs = 0;
+          _isPlaying = false;
+        });
+        _showSnack('Download selesai! Langsung masuk Koleksi: $_songTitle');
+      }
+    } on PlatformException catch (e) {
+      _showSnack(e.message ?? 'Gagal membuka Web AI Vocal Remover');
     }
   }
 
@@ -738,6 +758,12 @@ class _NadaKtvHomeState extends State<NadaKtvHome> {
                       ? const SizedBox(width: 14, height: 14, child: CircularProgressIndicator(strokeWidth: 2))
                       : const Icon(Icons.search, size: 16),
                   label: const Text('Lirik', style: TextStyle(fontSize: 12)),
+                ),
+                FilledButton.icon(
+                  style: FilledButton.styleFrom(backgroundColor: const Color(0xFF00E5FF), foregroundColor: Colors.black),
+                  onPressed: _openWebVocalRemover,
+                  icon: const Icon(Icons.public, size: 16),
+                  label: const Text('Web AI', style: TextStyle(fontSize: 12, fontWeight: FontWeight.bold)),
                 ),
                 FilledButton.icon(
                   style: FilledButton.styleFrom(backgroundColor: const Color(0xFF00B8D4), foregroundColor: Colors.black),
