@@ -18,10 +18,14 @@ class LyricLine {
   const LyricLine(this.timeMs, this.text);
 }
 
-const String appVersionName = String.fromEnvironment('APP_VERSION', defaultValue: '1.4.0');
-const String appVersionCode = String.fromEnvironment('APP_CODE', defaultValue: '5');
+const String appVersionName = String.fromEnvironment('APP_VERSION', defaultValue: '1.5.0');
+const String appVersionCode = String.fromEnvironment('APP_CODE', defaultValue: '6');
 
 const List<VersionEntry> versionHistory = [
+  VersionEntry(
+    '1.5.0',
+    'Tahap 6: Upgrade Vocal Remover V2 dengan Bass Bypass Filter (<200Hz) agar bass & kick drum tetap utuh saat vokal diredam, plus slider Volume Musik real-time.',
+  ),
   VersionEntry(
     '1.4.0',
     'Tahap 5: Daftar preview hasil pencarian lirik online sebelum download, dan Real-Time Total Vocal Remover (Center-Channel Cancellation L-R) langsung pada pemutaran MP3.',
@@ -87,6 +91,7 @@ class _NadaKtvHomeState extends State<NadaKtvHome> {
   double _micLevel = 0.0;
 
   double _vocalCut = 0.0;
+  double _musicGain = 1.0;
   double _musicVol = 0.8;
   double _vocalVol = 1.0;
 
@@ -177,6 +182,13 @@ class _NadaKtvHomeState extends State<NadaKtvHome> {
     setState(() => _vocalCut = val);
     try {
       await _channel.invokeMethod('setVocalRemover', {'vocalCut': val});
+    } catch (_) {}
+  }
+
+  Future<void> _setMusicGain(double val) async {
+    setState(() => _musicGain = val);
+    try {
+      await _channel.invokeMethod('setMusicGain', {'gain': val});
     } catch (_) {}
   }
 
@@ -547,7 +559,7 @@ class _NadaKtvHomeState extends State<NadaKtvHome> {
                 ),
               ],
             ),
-            const SizedBox(height: 6),
+            const SizedBox(height: 4),
             Row(
               children: [
                 const Icon(Icons.voice_over_off, size: 16, color: Color(0xFF00E5FF)),
@@ -575,6 +587,25 @@ class _NadaKtvHomeState extends State<NadaKtvHome> {
                       fontSize: 11,
                       fontWeight: FontWeight.bold,
                     ),
+                  ),
+                ),
+              ],
+            ),
+            Row(
+              children: [
+                const Icon(Icons.volume_up, size: 16, color: Colors.white70),
+                const SizedBox(width: 6),
+                Text(
+                  'Musik ${(_musicGain * 100).toInt()}%',
+                  style: const TextStyle(color: Colors.white70, fontSize: 11),
+                ),
+                Expanded(
+                  child: Slider(
+                    value: _musicGain,
+                    min: 0.0,
+                    max: 1.5,
+                    activeColor: const Color(0xFFE0B0FF),
+                    onChanged: _setMusicGain,
                   ),
                 ),
               ],
