@@ -46,6 +46,7 @@ class MainActivity : FlutterActivity() {
     private val CHANNEL = "com.mastiwul.nadaktv/audio"
     private val REQ_AUDIO = 1001
     private val REQ_LRC = 1002
+    private val REQ_WEB_VOCAL = 1003
     private val REQ_MIC_PERM = 2001
 
     private var pendingResult: MethodChannel.Result? = null
@@ -99,6 +100,12 @@ class MainActivity : FlutterActivity() {
                         addCategory(Intent.CATEGORY_OPENABLE)
                     }
                     startActivityForResult(Intent.createChooser(intent, "Pilih File Lirik (.lrc)"), REQ_LRC)
+                }
+
+                "openWebVocalRemover" -> {
+                    pendingResult = result
+                    val intent = Intent(this, WebVocalRemoverActivity::class.java)
+                    startActivityForResult(intent, REQ_WEB_VOCAL)
                 }
 
                 "listSavedInstrumentals" -> {
@@ -174,7 +181,6 @@ class MainActivity : FlutterActivity() {
                             }
                             tempInput.delete()
 
-                            // Otomatis muat file hasil karaoke ke player
                             stopMusicThread = true
                             isMusicPlaying = false
                             selectedAudioUri = Uri.fromFile(outFile)
@@ -408,7 +414,6 @@ class MainActivity : FlutterActivity() {
         return temp
     }
 
-    // METODE B: Self-Hosted Python FastAPI + Demucs (/separate)
     private fun runPythonFastApiSeparation(baseUrl: String, inputFile: File, outFile: File) {
         val endpoint = if (baseUrl.endsWith("/separate")) baseUrl else "$baseUrl/separate"
         val boundary = "----NadaKTVBoundary${System.currentTimeMillis()}"
@@ -447,9 +452,7 @@ class MainActivity : FlutterActivity() {
         conn.disconnect()
     }
 
-    // METODE A: Hugging Face Space (Gradio API 2-Step Queue)
     private fun runHfGradioSeparation(baseUrl: String, hfToken: String, inputFile: File, outFile: File) {
-        // 1. Upload file ke /gradio_api/upload
         val boundary = "----NadaKTVHF${System.currentTimeMillis()}"
         val uploadConn = (URL("$baseUrl/gradio_api/upload").openConnection() as HttpURLConnection).apply {
             requestMethod = "POST"
@@ -482,7 +485,6 @@ class MainActivity : FlutterActivity() {
         uploadConn.disconnect()
         val uploadedPath = JSONArray(uploadResp).getString(0)
 
-        // 2. Kirim job ke /gradio_api/call/predict
         val callConn = (URL("$baseUrl/gradio_api/call/predict").openConnection() as HttpURLConnection).apply {
             requestMethod = "POST"
             doOutput = true
@@ -503,7 +505,6 @@ class MainActivity : FlutterActivity() {
         callConn.disconnect()
         val eventId = JSONObject(callResp).getString("event_id")
 
-        // 3. Tunggu SSE result dari /gradio_api/call/predict/{eventId}
         val sseConn = (URL("$baseUrl/gradio_api/call/predict/$eventId").openConnection() as HttpURLConnection).apply {
             requestMethod = "GET"
             connectTimeout = 20000
@@ -735,7 +736,7 @@ class MainActivity : FlutterActivity() {
             requestMethod = "GET"
             connectTimeout = 10000
             readTimeout = 10000
-            setRequestProperty("User-Agent", "NadaKTV/1.6.0 (Android)")
+            setRequestProperty("User-Agent", "NadaKTV/1.7.0 (Android)")
         }
 
         val code = conn.responseCode
@@ -799,6 +800,33 @@ class MainActivity : FlutterActivity() {
         super.onActivityResult(requestCode, resultCode, data)
         val res = pendingResult ?: return
         pendingResult = null
+
+        if (requestCode == REQ_WEB_VOCAL) {
+            val savedPath = data?.getStringExtra("saved_path")
+            val savedName = data?.getStringExtra("saved_name")
+            if (resultCode == Activity.RESULT_OK && savedPath != null && File(savedPath).exists()) {
+                try {
+                    stopMusicThread = true
+                    isMusicPlaying = false
+                    selectedAudioUri = Uri.fromFile(File(savedPath))
+                    selectedSongTitle = savedName ?: "Web_Instrumental"
+                    currentPositionMs = 0L
+                    seekTargetMs = -1L
+
+                    val mmr = MediaMetadataRetriever()
+                    mmr.setDataSource(savedPath)
+                    songDurationMs = (mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 1L).coerceAtLeast(1L)
+                    mmr.release()
+
+                    res.success(mapOf("title" to selectedSongTitle, "path" to savedPath, "duration" to songDurationMs.toInt()))
+                } catch (e: Exception) {
+                    res.error("WEB_LOAD_ERR", e.message ?: "Gagal memuat file hasil download", null)
+                }
+            } else {
+                res.success(null)
+            }
+            return
+        }
 
         if (resultCode != Activity.RESULT_OK || data?.data == null) {
             res.success(null)
