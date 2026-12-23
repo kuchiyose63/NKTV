@@ -18,10 +18,14 @@ class LyricLine {
   const LyricLine(this.timeMs, this.text);
 }
 
-const String appVersionName = String.fromEnvironment('APP_VERSION', defaultValue: '1.2.0');
-const String appVersionCode = String.fromEnvironment('APP_CODE', defaultValue: '3');
+const String appVersionName = String.fromEnvironment('APP_VERSION', defaultValue: '1.3.0');
+const String appVersionCode = String.fromEnvironment('APP_CODE', defaultValue: '4');
 
 const List<VersionEntry> versionHistory = [
+  VersionEntry(
+    '1.3.0',
+    'Tahap 4: Cari & Download lirik online (.lrc tersinkronisasi) langsung berdasarkan Judul & Artis via LRCLIB API.',
+  ),
   VersionEntry(
     '1.2.0',
     'Tahap 3: Fitur Mix & Simpan (gabung vokal + musik MP3 jadi 1 file WAV), slider volume musik/vokal, dan pengaman otomatis proguard-rules.pro untuk R8.',
@@ -72,6 +76,7 @@ class _NadaKtvHomeState extends State<NadaKtvHome> {
   bool _isPlayingPreview = false;
   bool _hasRecording = false;
   bool _isMixing = false;
+  bool _isSearchingLrc = false;
 
   int _positionMs = 0;
   int _durationMs = 1;
@@ -85,7 +90,7 @@ class _NadaKtvHomeState extends State<NadaKtvHome> {
   bool _reverb = false;
 
   List<LyricLine> _lyrics = [
-    const LyricLine(0, 'Pilih file MP3 & LRC untuk mulai berkaraoke'),
+    const LyricLine(0, 'Pilih MP3 & LRC lokal, atau ketuk Cari Lirik online'),
   ];
   final ScrollController _scrollController = ScrollController();
   Timer? _pollTimer;
@@ -196,6 +201,94 @@ class _NadaKtvHomeState extends State<NadaKtvHome> {
       }
     } on PlatformException catch (e) {
       _showSnack(e.message ?? 'Gagal membaca file LRC');
+    }
+  }
+
+  Future<void> _showSearchLyricsDialog() async {
+    final titleCtrl = TextEditingController();
+    final artistCtrl = TextEditingController();
+
+    final submitted = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        backgroundColor: const Color(0xFF1A0B2E),
+        title: const Text('Cari Lirik Online', style: TextStyle(color: Colors.white)),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            TextField(
+              controller: titleCtrl,
+              style: const TextStyle(color: Colors.white),
+              decoration: const InputDecoration(
+                labelText: 'Judul Lagu',
+                hintText: 'Contoh: Separuh Aku',
+                labelStyle: TextStyle(color: Color(0xFF00E5FF)),
+              ),
+            ),
+            const SizedBox(height: 10),
+            TextField(
+              controller: artistCtrl,
+              style: const TextStyle(color: Colors.white),
+              decoration: const InputDecoration(
+                labelText: 'Nama Artis (Opsional)',
+                hintText: 'Contoh: Noah',
+                labelStyle: TextStyle(color: Colors.white70),
+              ),
+            ),
+          ],
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('Batal', style: TextStyle(color: Colors.white54)),
+          ),
+          FilledButton.icon(
+            onPressed: () => Navigator.pop(ctx, true),
+            icon: const Icon(Icons.download, size: 18),
+            label: const Text('Download'),
+          ),
+        ],
+      ),
+    );
+
+    if (submitted != true) return;
+    final title = titleCtrl.text.trim();
+    final artist = artistCtrl.text.trim();
+    if (title.isEmpty) {
+      _showSnack('Judul lagu wajib diisi');
+      return;
+    }
+
+    setState(() => _isSearchingLrc = true);
+    try {
+      final res = await _channel.invokeMapMethod<String, dynamic>('searchDownloadLrc', {
+        'title': title,
+        'artist': artist,
+      });
+      if (res != null && mounted) {
+        final rawList = res['lines'] as List<dynamic>? ?? [];
+        final isSynced = res['isSynced'] as bool? ?? false;
+        final trackName = res['trackName'] as String? ?? title;
+        final artistName = res['artistName'] as String? ?? artist;
+
+        final parsed = rawList.map((e) {
+          final m = Map<String, dynamic>.from(e as Map);
+          return LyricLine((m['timeMs'] as num).toInt(), m['text'] as String);
+        }).toList();
+
+        if (parsed.isNotEmpty) {
+          setState(() {
+            _lyrics = parsed;
+            _lastActiveIndex = -1;
+          });
+          final modeLabel = isSynced ? 'Synced .LRC' : 'Plain Text';
+          _showSnack('Berhasil ($modeLabel): $trackName - $artistName (${parsed.length} baris)');
+        }
+      }
+    } on PlatformException catch (e) {
+      _showSnack(e.message ?? 'Gagal mengunduh lirik online');
+    } finally {
+      if (mounted) setState(() => _isSearchingLrc = false);
     }
   }
 
@@ -344,19 +437,27 @@ class _NadaKtvHomeState extends State<NadaKtvHome> {
               style: const TextStyle(color: Colors.white70, fontSize: 13),
             ),
             const SizedBox(height: 8),
-            Row(
-              mainAxisAlignment: MainAxisAlignment.center,
+            Wrap(
+              spacing: 8,
+              runSpacing: 6,
+              alignment: WrapAlignment.center,
               children: [
                 OutlinedButton.icon(
                   onPressed: _pickAudio,
-                  icon: const Icon(Icons.music_note, size: 18),
-                  label: const Text('Pilih MP3'),
+                  icon: const Icon(Icons.music_note, size: 17),
+                  label: const Text('Pilih MP3', style: TextStyle(fontSize: 12)),
                 ),
-                const SizedBox(width: 10),
                 OutlinedButton.icon(
                   onPressed: _pickLrc,
-                  icon: const Icon(Icons.lyrics, size: 18),
-                  label: const Text('Pilih LRC'),
+                  icon: const Icon(Icons.lyrics, size: 17),
+                  label: const Text('Pilih LRC', style: TextStyle(fontSize: 12)),
+                ),
+                FilledButton.tonalIcon(
+                  onPressed: _isSearchingLrc ? null : _showSearchLyricsDialog,
+                  icon: _isSearchingLrc
+                      ? const SizedBox(width: 14, height: 14, child: CircularProgressIndicator(strokeWidth: 2))
+                      : const Icon(Icons.cloud_download, size: 17),
+                  label: const Text('Cari Lirik', style: TextStyle(fontSize: 12)),
                 ),
               ],
             ),
@@ -422,7 +523,6 @@ class _NadaKtvHomeState extends State<NadaKtvHome> {
               ),
             ),
             const SizedBox(height: 6),
-            // Kontrol volume mixing
             if (_hasRecording && !_isRecording)
               Row(
                 children: [
