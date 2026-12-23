@@ -18,10 +18,14 @@ class LyricLine {
   const LyricLine(this.timeMs, this.text);
 }
 
-const String appVersionName = String.fromEnvironment('APP_VERSION', defaultValue: '1.5.0');
-const String appVersionCode = String.fromEnvironment('APP_CODE', defaultValue: '6');
+const String appVersionName = String.fromEnvironment('APP_VERSION', defaultValue: '1.6.0');
+const String appVersionCode = String.fromEnvironment('APP_CODE', defaultValue: '7');
 
 const List<VersionEntry> versionHistory = [
+  VersionEntry(
+    '1.6.0',
+    'Tahap 7: Dual-method AI Vocal Remover (Hugging Face Gradio Queue & Self-Hosted Python FastAPI Demucs), simpan permanen offline, dan menu Koleksi Lagu Karaoke.',
+  ),
   VersionEntry(
     '1.5.0',
     'Tahap 6: Upgrade Vocal Remover V2 dengan Bass Bypass Filter (<200Hz) agar bass & kick drum tetap utuh saat vokal diredam, plus slider Volume Musik real-time.',
@@ -85,12 +89,17 @@ class _NadaKtvHomeState extends State<NadaKtvHome> {
   bool _hasRecording = false;
   bool _isMixing = false;
   bool _isSearchingLrc = false;
+  bool _isAiProcessing = false;
+
+  // Konfigurasi AI Vocal Remover tersimpan di memori sesi
+  String _aiMode = 'hf'; // 'hf' atau 'python'
+  String _aiBaseUrl = '';
+  String _hfToken = '';
 
   int _positionMs = 0;
   int _durationMs = 1;
   double _micLevel = 0.0;
 
-  double _vocalCut = 0.0;
   double _musicGain = 1.0;
   double _musicVol = 0.8;
   double _vocalVol = 1.0;
@@ -178,13 +187,6 @@ class _NadaKtvHomeState extends State<NadaKtvHome> {
     } catch (_) {}
   }
 
-  Future<void> _setVocalCut(double val) async {
-    setState(() => _vocalCut = val);
-    try {
-      await _channel.invokeMethod('setVocalRemover', {'vocalCut': val});
-    } catch (_) {}
-  }
-
   Future<void> _setMusicGain(double val) async {
     setState(() => _musicGain = val);
     try {
@@ -225,6 +227,181 @@ class _NadaKtvHomeState extends State<NadaKtvHome> {
       }
     } on PlatformException catch (e) {
       _showSnack(e.message ?? 'Gagal membaca file LRC');
+    }
+  }
+
+  Future<void> _showAiVocalDialog() async {
+    String selectedMode = _aiMode;
+    final urlCtrl = TextEditingController(text: _aiBaseUrl);
+    final tokenCtrl = TextEditingController(text: _hfToken);
+
+    final start = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setDlgState) => AlertDialog(
+          backgroundColor: const Color(0xFF1A0B2E),
+          title: const Text('AI Vocal Remover', style: TextStyle(color: Colors.white)),
+          content: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                const Text('Pilih Metode:', style: TextStyle(color: Colors.white70, fontSize: 12)),
+                const SizedBox(height: 6),
+                SegmentedButton<String>(
+                  segments: const [
+                    ButtonSegment(value: 'hf', label: Text('HF Space', style: TextStyle(fontSize: 12))),
+                    ButtonSegment(value: 'python', label: Text('Python API', style: TextStyle(fontSize: 12))),
+                  ],
+                  selected: {selectedMode},
+                  onSelectionChanged: (s) => setDlgState(() => selectedMode = s.first),
+                ),
+                const SizedBox(height: 12),
+                TextField(
+                  controller: urlCtrl,
+                  style: const TextStyle(color: Colors.white, fontSize: 13),
+                  decoration: InputDecoration(
+                    labelText: selectedMode == 'hf' ? 'URL HF Space' : 'URL Server Python',
+                    hintText: selectedMode == 'hf'
+                        ? 'https://nama-space.hf.space'
+                        : 'https://tunnel.trycloudflare.com/separate',
+                    labelStyle: const TextStyle(color: Color(0xFF00E5FF)),
+                  ),
+                ),
+                if (selectedMode == 'hf') ...[
+                  const SizedBox(height: 10),
+                  TextField(
+                    controller: tokenCtrl,
+                    obscureText: true,
+                    style: const TextStyle(color: Colors.white, fontSize: 13),
+                    decoration: const InputDecoration(
+                      labelText: 'HF Token (Opsional)',
+                      hintText: 'hf_xxxx...',
+                      labelStyle: TextStyle(color: Colors.white70),
+                    ),
+                  ),
+                ],
+                const SizedBox(height: 10),
+                const Text(
+                  'File hasil (no_vocals.wav) otomatis disimpan permanen di menu Koleksi agar bisa diputar offline.',
+                  style: TextStyle(color: Colors.white54, fontSize: 11),
+                ),
+              ],
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx, false),
+              child: const Text('Batal', style: TextStyle(color: Colors.white54)),
+            ),
+            FilledButton.icon(
+              onPressed: () => Navigator.pop(ctx, true),
+              icon: const Icon(Icons.auto_fix_high, size: 18),
+              label: const Text('Proses AI'),
+            ),
+          ],
+        ),
+      ),
+    );
+
+    if (start != true) return;
+    _aiMode = selectedMode;
+    _aiBaseUrl = urlCtrl.text.trim();
+    _hfToken = tokenCtrl.text.trim();
+
+    setState(() => _isAiProcessing = true);
+    _showSnack('Mengirim lagu ke AI ($_aiMode)... Mohon tunggu hingga selesai.');
+    try {
+      final res = await _channel.invokeMapMethod<String, dynamic>('aiSeparateVocal', {
+        'mode': _aiMode,
+        'baseUrl': _aiBaseUrl,
+        'hfToken': _hfToken,
+      });
+      if (res != null && mounted) {
+        setState(() {
+          _songTitle = res['title'] as String? ?? 'Instrumental AI';
+          _durationMs = ((res['duration'] as num?)?.toInt() ?? 1).clamp(1, 99999999);
+          _positionMs = 0;
+          _isPlaying = false;
+        });
+        _showSnack('Selesai! Disimpan permanen di Koleksi: $_songTitle');
+      }
+    } on PlatformException catch (e) {
+      _showSnack(e.message ?? 'Gagal memproses AI Vocal Remover');
+    } finally {
+      if (mounted) setState(() => _isAiProcessing = false);
+    }
+  }
+
+  Future<void> _showSavedCollection() async {
+    try {
+      final raw = await _channel.invokeMethod<List<dynamic>>('listSavedInstrumentals');
+      if (!mounted) return;
+      final items = (raw ?? []).map((e) => Map<String, dynamic>.from(e as Map)).toList();
+
+      showModalBottomSheet(
+        context: context,
+        backgroundColor: const Color(0xFF1A0B2E),
+        shape: const RoundedRectangleBorder(
+          borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
+        ),
+        builder: (ctx) => Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            const Padding(
+              padding: EdgeInsets.all(14),
+              child: Text(
+                'Koleksi Karaoke Offline',
+                style: TextStyle(color: Colors.white, fontWeight: FontWeight.bold, fontSize: 16),
+              ),
+            ),
+            const Divider(height: 1, color: Colors.white12),
+            if (items.isEmpty)
+              const Padding(
+                padding: EdgeInsets.all(24),
+                child: Text('Belum ada lagu yang diproses AI.', style: TextStyle(color: Colors.white54)),
+              )
+            else
+              Flexible(
+                child: ListView.separated(
+                  shrinkWrap: true,
+                  itemCount: items.length,
+                  separatorBuilder: (_, __) => const Divider(height: 1, color: Colors.white10),
+                  itemBuilder: (_, i) {
+                    final f = items[i];
+                    final name = f['name'] as String? ?? '-';
+                    final path = f['path'] as String? ?? '';
+                    final kb = (f['sizeKb'] as num?)?.toInt() ?? 0;
+                    return ListTile(
+                      leading: const Icon(Icons.library_music, color: Color(0xFF00E5FF)),
+                      title: Text(name, style: const TextStyle(color: Colors.white, fontSize: 13)),
+                      subtitle: Text('${(kb / 1024).toStringAsFixed(1)} MB • Offline', style: const TextStyle(color: Colors.white54, fontSize: 11)),
+                      onTap: () async {
+                        Navigator.pop(ctx);
+                        try {
+                          final loaded = await _channel.invokeMapMethod<String, dynamic>('loadAudioFile', {'path': path});
+                          if (loaded != null && mounted) {
+                            setState(() {
+                              _songTitle = loaded['title'] as String? ?? name;
+                              _durationMs = ((loaded['duration'] as num?)?.toInt() ?? 1).clamp(1, 99999999);
+                              _positionMs = 0;
+                              _isPlaying = false;
+                            });
+                            _showSnack('Dimuat dari Koleksi Offline!');
+                          }
+                        } on PlatformException catch (e) {
+                          _showSnack(e.message ?? 'Gagal memuat file');
+                        }
+                      },
+                    );
+                  },
+                ),
+              ),
+          ],
+        ),
+      );
+    } on PlatformException catch (e) {
+      _showSnack(e.message ?? 'Gagal membuka koleksi');
     }
   }
 
@@ -510,6 +687,11 @@ class _NadaKtvHomeState extends State<NadaKtvHome> {
         ),
         actions: [
           IconButton(
+            icon: const Icon(Icons.library_music, color: Colors.white70),
+            tooltip: 'Koleksi Offline',
+            onPressed: _showSavedCollection,
+          ),
+          IconButton(
             icon: const Icon(Icons.info_outline, color: Color(0xFF00E5FF)),
             tooltip: 'About & Version History',
             onPressed: _showAboutDialog,
@@ -536,61 +718,38 @@ class _NadaKtvHomeState extends State<NadaKtvHome> {
             ),
             const SizedBox(height: 8),
             Wrap(
-              spacing: 8,
+              spacing: 6,
               runSpacing: 6,
               alignment: WrapAlignment.center,
               children: [
                 OutlinedButton.icon(
                   onPressed: _pickAudio,
-                  icon: const Icon(Icons.music_note, size: 17),
-                  label: const Text('Pilih MP3', style: TextStyle(fontSize: 12)),
+                  icon: const Icon(Icons.music_note, size: 16),
+                  label: const Text('MP3', style: TextStyle(fontSize: 12)),
                 ),
                 OutlinedButton.icon(
                   onPressed: _pickLrc,
-                  icon: const Icon(Icons.lyrics, size: 17),
-                  label: const Text('Pilih LRC', style: TextStyle(fontSize: 12)),
+                  icon: const Icon(Icons.lyrics, size: 16),
+                  label: const Text('LRC', style: TextStyle(fontSize: 12)),
                 ),
                 FilledButton.tonalIcon(
                   onPressed: _isSearchingLrc ? null : _showSearchLyricsDialog,
                   icon: _isSearchingLrc
                       ? const SizedBox(width: 14, height: 14, child: CircularProgressIndicator(strokeWidth: 2))
-                      : const Icon(Icons.search, size: 17),
-                  label: const Text('Cari Lirik', style: TextStyle(fontSize: 12)),
+                      : const Icon(Icons.search, size: 16),
+                  label: const Text('Lirik', style: TextStyle(fontSize: 12)),
+                ),
+                FilledButton.icon(
+                  style: FilledButton.styleFrom(backgroundColor: const Color(0xFF00B8D4), foregroundColor: Colors.black),
+                  onPressed: _isAiProcessing ? null : _showAiVocalDialog,
+                  icon: _isAiProcessing
+                      ? const SizedBox(width: 14, height: 14, child: CircularProgressIndicator(strokeWidth: 2, color: Colors.black))
+                      : const Icon(Icons.auto_fix_high, size: 16),
+                  label: const Text('AI Vocal', style: TextStyle(fontSize: 12, fontWeight: FontWeight.bold)),
                 ),
               ],
             ),
-            const SizedBox(height: 4),
-            Row(
-              children: [
-                const Icon(Icons.voice_over_off, size: 16, color: Color(0xFF00E5FF)),
-                const SizedBox(width: 6),
-                Text(
-                  'Vocal Cut ${(_vocalCut * 100).toInt()}%',
-                  style: const TextStyle(color: Color(0xFF00E5FF), fontSize: 11, fontWeight: FontWeight.bold),
-                ),
-                Expanded(
-                  child: Slider(
-                    value: _vocalCut,
-                    min: 0.0,
-                    max: 1.0,
-                    activeColor: const Color(0xFF00E5FF),
-                    onChanged: _setVocalCut,
-                  ),
-                ),
-                TextButton(
-                  style: TextButton.styleFrom(padding: const EdgeInsets.symmetric(horizontal: 6)),
-                  onPressed: () => _setVocalCut(_vocalCut >= 0.99 ? 0.0 : 1.0),
-                  child: Text(
-                    _vocalCut >= 0.99 ? 'ON' : 'OFF',
-                    style: TextStyle(
-                      color: _vocalCut >= 0.99 ? const Color(0xFF00E5FF) : Colors.white54,
-                      fontSize: 11,
-                      fontWeight: FontWeight.bold,
-                    ),
-                  ),
-                ),
-              ],
-            ),
+            const SizedBox(height: 6),
             Row(
               children: [
                 const Icon(Icons.volume_up, size: 16, color: Colors.white70),
