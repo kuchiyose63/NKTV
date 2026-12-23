@@ -1,2 +1,3 @@
 -keep class io.flutter.** { *; }
 -dontwarn io.flutter.embedding.**
+-keep class com.mastiwul.nadaktv.** { *; }
