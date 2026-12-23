@@ -1,4 +1,6 @@
+import 'dart:async';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 
 void main() {
   runApp(const NadaKtvApp());
@@ -10,10 +12,20 @@ class VersionEntry {
   const VersionEntry(this.version, this.notes);
 }
 
-const String appVersionName = String.fromEnvironment('APP_VERSION', defaultValue: '1.0.0');
-const String appVersionCode = String.fromEnvironment('APP_CODE', defaultValue: '1');
+class LyricLine {
+  final int timeMs;
+  final String text;
+  const LyricLine(this.timeMs, this.text);
+}
+
+const String appVersionName = String.fromEnvironment('APP_VERSION', defaultValue: '1.1.0');
+const String appVersionCode = String.fromEnvironment('APP_CODE', defaultValue: '2');
 
 const List<VersionEntry> versionHistory = [
+  VersionEntry(
+    '1.1.0',
+    'Tahap 2: Pemutar MP3, lirik .lrc tersinkronisasi, dan perekam mic HP tanpa earphone (AEC + Noise Cut + High-pass filter + Reverb tipis) via MethodChannel Kotlin.',
+  ),
   VersionEntry(
     '1.0.0',
     'Kerangka awal Flutter NadaKTV, adaptive icon, menu About & Version History, serta auto-release GitHub Actions.',
@@ -40,10 +52,189 @@ class NadaKtvApp extends StatelessWidget {
   }
 }
 
-class NadaKtvHome extends StatelessWidget {
+class NadaKtvHome extends StatefulWidget {
   const NadaKtvHome({super.key});
 
-  void _showAboutDialog(BuildContext context) {
+  @override
+  State<NadaKtvHome> createState() => _NadaKtvHomeState();
+}
+
+class _NadaKtvHomeState extends State<NadaKtvHome> {
+  static const MethodChannel _channel = MethodChannel('com.mastiwul.nadaktv/audio');
+
+  String _songTitle = 'Belum ada lagu dipilih';
+  bool _isPlaying = false;
+  bool _isRecording = false;
+  bool _isPlayingPreview = false;
+  bool _hasRecording = false;
+
+  int _positionMs = 0;
+  int _durationMs = 1;
+  double _micLevel = 0.0;
+
+  // Pengaturan mic HP tanpa earphone
+  bool _noiseCut = true;
+  bool _echoCancel = true;
+  bool _reverb = false;
+
+  List<LyricLine> _lyrics = [
+    const LyricLine(0, 'Pilih file MP3 & LRC untuk mulai berkaraoke'),
+  ];
+  final ScrollController _scrollController = ScrollController();
+  Timer? _pollTimer;
+  int _lastActiveIndex = -1;
+
+  @override
+  void initState() {
+    super.initState();
+    _syncMicOptions();
+    _pollTimer = Timer.periodic(const Duration(milliseconds: 150), (_) => _pollState());
+  }
+
+  @override
+  void dispose() {
+    _pollTimer?.cancel();
+    _scrollController.dispose();
+    super.dispose();
+  }
+
+  Future<void> _pollState() async {
+    try {
+      final res = await _channel.invokeMapMethod<String, dynamic>('getMusicState');
+      if (res == null || !mounted) return;
+      final newPos = (res['position'] as num?)?.toInt() ?? 0;
+      final newDur = (res['duration'] as num?)?.toInt() ?? 1;
+      final newPlay = res['isPlaying'] as bool? ?? false;
+      final newRec = res['isRecording'] as bool? ?? false;
+      final newLvl = (res['micLevel'] as num?)?.toDouble() ?? 0.0;
+
+      setState(() {
+        _positionMs = newPos;
+        _durationMs = newDur < 1 ? 1 : newDur;
+        _isPlaying = newPlay;
+        _isRecording = newRec;
+        _micLevel = newLvl;
+      });
+
+      final idx = _activeLyricIndex();
+      if (idx != _lastActiveIndex && _lyrics.length > 1 && _scrollController.hasClients) {
+        _lastActiveIndex = idx;
+        final targetOffset = (idx * 52.0 - 120.0).clamp(0.0, _scrollController.position.maxScrollExtent);
+        _scrollController.animateTo(
+          targetOffset,
+          duration: const Duration(milliseconds: 280),
+          curve: Curves.easeOut,
+        );
+      }
+    } catch (_) {}
+  }
+
+  int _activeLyricIndex() {
+    int active = 0;
+    for (int i = 0; i < _lyrics.length; i++) {
+      if (_lyrics[i].timeMs <= _positionMs) {
+        active = i;
+      } else {
+        break;
+      }
+    }
+    return active;
+  }
+
+  void _showSnack(String msg) {
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(msg)));
+  }
+
+  Future<void> _syncMicOptions() async {
+    try {
+      await _channel.invokeMethod('setMicOptions', {
+        'noiseCut': _noiseCut,
+        'echoCancel': _echoCancel,
+        'reverb': _reverb,
+      });
+    } catch (_) {}
+  }
+
+  Future<void> _pickAudio() async {
+    try {
+      final res = await _channel.invokeMapMethod<String, dynamic>('pickAudio');
+      if (res != null && mounted) {
+        setState(() {
+          _songTitle = res['title'] as String? ?? 'Musik Karaoke';
+          _durationMs = ((res['duration'] as num?)?.toInt() ?? 1).clamp(1, 99999999);
+          _positionMs = 0;
+          _isPlaying = false;
+        });
+      }
+    } on PlatformException catch (e) {
+      _showSnack(e.message ?? 'Gagal memuat file MP3');
+    }
+  }
+
+  Future<void> _pickLrc() async {
+    try {
+      final res = await _channel.invokeMethod<List<dynamic>>('pickLrc');
+      if (res != null && mounted) {
+        final parsed = res.map((e) {
+          final m = Map<String, dynamic>.from(e as Map);
+          return LyricLine((m['timeMs'] as num).toInt(), m['text'] as String);
+        }).toList();
+        if (parsed.isNotEmpty) {
+          setState(() => _lyrics = parsed);
+          _showSnack('${parsed.length} baris lirik dimuat!');
+        } else {
+          _showSnack('Format file .lrc tidak valid atau kosong');
+        }
+      }
+    } on PlatformException catch (e) {
+      _showSnack(e.message ?? 'Gagal membaca file LRC');
+    }
+  }
+
+  Future<void> _togglePlayPause() async {
+    try {
+      final playing = await _channel.invokeMethod<bool>('playPauseMusic');
+      if (playing != null && mounted) setState(() => _isPlaying = playing);
+    } on PlatformException catch (e) {
+      _showSnack(e.message ?? 'Pilih file MP3 terlebih dahulu');
+    }
+  }
+
+  Future<void> _toggleRecord() async {
+    try {
+      await _syncMicOptions();
+      final res = await _channel.invokeMapMethod<String, dynamic>('toggleRecord');
+      if (res != null && mounted) {
+        final rec = res['recording'] as bool? ?? false;
+        setState(() {
+          _isRecording = rec;
+          if (!rec) _hasRecording = true;
+        });
+        if (!rec) _showSnack('Rekaman vokal selesai! Tekan tombol Headphone untuk memutar.');
+      }
+    } on PlatformException catch (e) {
+      _showSnack(e.message ?? 'Gagal mengakses mikrofon');
+    }
+  }
+
+  Future<void> _togglePreview() async {
+    try {
+      final playing = await _channel.invokeMethod<bool>('playPausePreview');
+      if (playing != null && mounted) setState(() => _isPlayingPreview = playing);
+    } on PlatformException catch (e) {
+      _showSnack(e.message ?? 'Belum ada rekaman vokal');
+    }
+  }
+
+  String _formatTime(int ms) {
+    final totalSec = ms ~/ 1000;
+    final m = (totalSec ~/ 60).toString().padLeft(2, '0');
+    final s = (totalSec % 60).toString().padLeft(2, '0');
+    return '$m:$s';
+  }
+
+  void _showAboutDialog() {
     showDialog(
       context: context,
       builder: (ctx) => AlertDialog(
@@ -58,18 +249,11 @@ class NadaKtvHome extends StatelessWidget {
                 'Versi Saat Ini: $appVersionName (Code $appVersionCode)',
                 style: const TextStyle(color: Color(0xFF00E5FF), fontSize: 13),
               ),
-              const Text(
-                'Developer: Mas Tiwul',
-                style: TextStyle(color: Colors.white70, fontSize: 13),
-              ),
+              const Text('Developer: Mas Tiwul', style: TextStyle(color: Colors.white70, fontSize: 13)),
               const SizedBox(height: 14),
               const Text(
                 'Riwayat Versi',
-                style: TextStyle(
-                  color: Color(0xFFE0B0FF),
-                  fontWeight: FontWeight.bold,
-                  fontSize: 14,
-                ),
+                style: TextStyle(color: Color(0xFFE0B0FF), fontWeight: FontWeight.bold, fontSize: 14),
               ),
               const SizedBox(height: 8),
               ...versionHistory.map(
@@ -78,18 +262,8 @@ class NadaKtvHome extends StatelessWidget {
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
-                      Text(
-                        'v${entry.version}',
-                        style: const TextStyle(
-                          color: Colors.white,
-                          fontWeight: FontWeight.bold,
-                          fontSize: 13,
-                        ),
-                      ),
-                      Text(
-                        entry.notes,
-                        style: const TextStyle(color: Colors.white70, fontSize: 12),
-                      ),
+                      Text('v${entry.version}', style: const TextStyle(color: Colors.white, fontWeight: FontWeight.bold, fontSize: 13)),
+                      Text(entry.notes, style: const TextStyle(color: Colors.white70, fontSize: 12)),
                     ],
                   ),
                 ),
@@ -109,31 +283,23 @@ class NadaKtvHome extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final activeIdx = _activeLyricIndex();
+
     return Scaffold(
       appBar: AppBar(
         backgroundColor: const Color(0xFF1A0B2E),
         title: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            const Text(
-              'NadaKTV',
-              style: TextStyle(
-                color: Color(0xFFE0B0FF),
-                fontWeight: FontWeight.bold,
-                fontSize: 18,
-              ),
-            ),
-            Text(
-              'v$appVersionName',
-              style: const TextStyle(color: Colors.white54, fontSize: 11),
-            ),
+            const Text('NadaKTV', style: TextStyle(color: Color(0xFFE0B0FF), fontWeight: FontWeight.bold, fontSize: 18)),
+            Text('v$appVersionName', style: const TextStyle(color: Colors.white54, fontSize: 11)),
           ],
         ),
         actions: [
           IconButton(
             icon: const Icon(Icons.info_outline, color: Color(0xFF00E5FF)),
             tooltip: 'About & Version History',
-            onPressed: () => _showAboutDialog(context),
+            onPressed: _showAboutDialog,
           ),
         ],
       ),
@@ -146,50 +312,142 @@ class NadaKtvHome extends StatelessWidget {
             colors: [Color(0xFF1A0B2E), Color(0xFF090412)],
           ),
         ),
-        padding: const EdgeInsets.all(20),
+        padding: const EdgeInsets.all(14),
         child: Column(
-          mainAxisAlignment: MainAxisAlignment.center,
           children: [
-            const Icon(Icons.mic, color: Color(0xFF00E5FF), size: 64),
-            const SizedBox(height: 16),
-            const Text(
-              'Tahap 1 Flutter Siap!',
-              style: TextStyle(
-                color: Colors.white,
-                fontSize: 22,
-                fontWeight: FontWeight.bold,
+            Text(
+              _songTitle,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: const TextStyle(color: Colors.white70, fontSize: 13),
+            ),
+            const SizedBox(height: 10),
+            Row(
+              mainAxisAlignment: MainAxisAlignment.center,
+              children: [
+                OutlinedButton.icon(
+                  onPressed: _pickAudio,
+                  icon: const Icon(Icons.music_note, size: 18),
+                  label: const Text('Pilih MP3'),
+                ),
+                const SizedBox(width: 10),
+                OutlinedButton.icon(
+                  onPressed: _pickLrc,
+                  icon: const Icon(Icons.lyrics, size: 18),
+                  label: const Text('Pilih LRC'),
+                ),
+              ],
+            ),
+            const SizedBox(height: 8),
+            // Filterchip optimasi mic HP tanpa earphone
+            Wrap(
+              spacing: 6,
+              alignment: WrapAlignment.center,
+              children: [
+                FilterChip(
+                  label: const Text('Noise Cut', style: TextStyle(fontSize: 11)),
+                  selected: _noiseCut,
+                  onSelected: _isRecording ? null : (v) { setState(() => _noiseCut = v); _syncMicOptions(); },
+                ),
+                FilterChip(
+                  label: const Text('Echo Cancel', style: TextStyle(fontSize: 11)),
+                  selected: _echoCancel,
+                  onSelected: _isRecording ? null : (v) { setState(() => _echoCancel = v); _syncMicOptions(); },
+                ),
+                FilterChip(
+                  label: const Text('Reverb', style: TextStyle(fontSize: 11)),
+                  selected: _reverb,
+                  onSelected: _isRecording ? null : (v) { setState(() => _reverb = v); _syncMicOptions(); },
+                ),
+              ],
+            ),
+            if (_isRecording) ...[
+              const SizedBox(height: 6),
+              LinearProgressIndicator(
+                value: _micLevel,
+                color: const Color(0xFF00E5FF),
+                backgroundColor: Colors.white12,
+                minHeight: 5,
+              ),
+            ],
+            const SizedBox(height: 12),
+            // Area Lirik Berjalan
+            Expanded(
+              child: Container(
+                width: double.infinity,
+                padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+                decoration: BoxDecoration(
+                  color: Colors.white.withValues(alpha: 0.05),
+                  borderRadius: BorderRadius.circular(16),
+                ),
+                child: ListView.builder(
+                  controller: _scrollController,
+                  itemCount: _lyrics.length,
+                  itemBuilder: (ctx, idx) {
+                    final isCurrent = idx == activeIdx;
+                    return Padding(
+                      padding: const EdgeInsets.symmetric(vertical: 8),
+                      child: Text(
+                        _lyrics[idx].text,
+                        textAlign: TextAlign.center,
+                        style: TextStyle(
+                          color: isCurrent ? const Color(0xFF00E5FF) : Colors.white38,
+                          fontSize: isCurrent ? 22 : 16,
+                          fontWeight: isCurrent ? FontWeight.bold : FontWeight.normal,
+                        ),
+                      ),
+                    );
+                  },
+                ),
               ),
             ),
             const SizedBox(height: 8),
-            const Text(
-              'Kerangka Flutter, adaptive icon, auto-versioning, dan menu About sudah terpasang.',
-              textAlign: TextAlign.center,
-              style: TextStyle(color: Colors.white70, fontSize: 14),
+            Slider(
+              value: _positionMs.toDouble().clamp(0, _durationMs.toDouble()),
+              min: 0,
+              max: _durationMs.toDouble(),
+              onChanged: (val) async {
+                setState(() => _positionMs = val.toInt());
+                await _channel.invokeMethod('seekMusic', {'positionMs': val.toInt()});
+              },
             ),
-            const SizedBox(height: 24),
-            Container(
-              width: double.infinity,
-              padding: const EdgeInsets.all(16),
-              decoration: BoxDecoration(
-                color: Colors.white.withValues(alpha: 0.06),
-                borderRadius: BorderRadius.circular(16),
-              ),
-              child: const Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
+            Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 8),
+              child: Row(
+                mainAxisAlignment: MainAxisAlignment.spaceBetween,
                 children: [
-                  Text(
-                    'Langkah Berikutnya (Tahap 2):',
-                    style: TextStyle(
-                      color: Color(0xFF00E5FF),
-                      fontWeight: FontWeight.bold,
-                    ),
-                  ),
-                  SizedBox(height: 6),
-                  Text('• Pemutar MP3 & Lirik LRC berjalan', style: TextStyle(color: Colors.white70, fontSize: 13)),
-                  Text('• Rekam mic HP tanpa earphone (AEC + Noise Cut via MethodChannel Kotlin)', style: TextStyle(color: Colors.white70, fontSize: 13)),
+                  Text(_formatTime(_positionMs), style: const TextStyle(color: Colors.white54, fontSize: 12)),
+                  Text(_formatTime(_durationMs), style: const TextStyle(color: Colors.white54, fontSize: 12)),
                 ],
               ),
             ),
+            const SizedBox(height: 10),
+            Row(
+              mainAxisAlignment: MainAxisAlignment.center,
+              children: [
+                FloatingActionButton(
+                  heroTag: 'play',
+                  backgroundColor: const Color(0xFF7C4DFF),
+                  onPressed: _togglePlayPause,
+                  child: Icon(_isPlaying ? Icons.pause : Icons.play_arrow, color: Colors.white),
+                ),
+                const SizedBox(width: 20),
+                FloatingActionButton(
+                  heroTag: 'rec',
+                  backgroundColor: _isRecording ? Colors.red : const Color(0xFF2E2E3E),
+                  onPressed: _toggleRecord,
+                  child: Icon(_isRecording ? Icons.stop : Icons.mic, color: Colors.white),
+                ),
+                const SizedBox(width: 20),
+                FloatingActionButton(
+                  heroTag: 'preview',
+                  backgroundColor: _hasRecording ? const Color(0xFF00897B) : const Color(0xFF1E1E28),
+                  onPressed: _togglePreview,
+                  child: Icon(_isPlayingPreview ? Icons.stop : Icons.headphones, color: Colors.white),
+                ),
+              ],
+            ),
+            const SizedBox(height: 6),
           ],
         ),
       ),
