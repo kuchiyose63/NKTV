@@ -1,8 +1,6 @@
 name: Build & Release NadaKTV (Flutter)
 
 on:
-  push:
-    branches: [ main ]
   workflow_dispatch:
 
 permissions:
@@ -61,12 +59,18 @@ jobs:
         with:
           channel: 'stable'
 
-      - name: Ensure Android v2 Embedding Files Exist
+      - name: Ensure Android v2 Embedding & Proguard Rules
         run: |
           if [ ! -f android/settings.gradle ] && [ ! -f android/settings.gradle.kts ]; then
-            echo "Menyiapkan file android standar Flutter v2..."
             flutter create --platforms=android --org=com.mastiwul --project-name=nadaktv /tmp/nadaktv_tpl
             cp -rn /tmp/nadaktv_tpl/android/. android/
+          fi
+          if [ ! -f android/app/proguard-rules.pro ]; then
+            cat << 'EOF' > android/app/proguard-rules.pro
+          -keep class io.flutter.** { *; }
+          -dontwarn io.flutter.embedding.**
+          -keep class com.mastiwul.nadaktv.** { *; }
+          EOF
           fi
 
       - name: Decode Keystore (if secret exists)
