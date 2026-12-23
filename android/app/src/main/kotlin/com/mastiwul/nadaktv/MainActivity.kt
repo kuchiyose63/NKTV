@@ -22,12 +22,16 @@ import androidx.core.content.ContextCompat
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
+import org.json.JSONObject
 import java.io.BufferedReader
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.InputStreamReader
 import java.io.RandomAccessFile
+import java.net.HttpURLConnection
+import java.net.URL
+import java.net.URLEncoder
 import java.nio.ByteOrder
 import kotlin.concurrent.thread
 import kotlin.math.abs
@@ -73,6 +77,25 @@ class MainActivity : FlutterActivity() {
                         addCategory(Intent.CATEGORY_OPENABLE)
                     }
                     startActivityForResult(Intent.createChooser(intent, "Pilih File Lirik (.lrc)"), REQ_LRC)
+                }
+
+                "searchDownloadLrc" -> {
+                    val title = call.argument<String>("title")?.trim() ?: ""
+                    val artist = call.argument<String>("artist")?.trim() ?: ""
+                    if (title.isEmpty()) {
+                        result.error("EMPTY_TITLE", "Masukkan judul lagu terlebih dahulu", null)
+                        return@setMethodCallHandler
+                    }
+                    thread(start = true) {
+                        try {
+                            val responseMap = fetchOnlineLyrics(title, artist)
+                            runOnUiThread { result.success(responseMap) }
+                        } catch (e: Exception) {
+                            runOnUiThread {
+                                result.error("LRC_ONLINE_ERR", e.message ?: "Gagal mengunduh lirik online", null)
+                            }
+                        }
+                    }
                 }
 
                 "playPauseMusic" -> {
@@ -209,6 +232,100 @@ class MainActivity : FlutterActivity() {
         }
     }
 
+    private fun fetchOnlineLyrics(title: String, artist: String): HashMap<String, Any> {
+        val encTitle = URLEncoder.encode(title, "UTF-8")
+        val encArtist = URLEncoder.encode(artist, "UTF-8")
+        val urlStr = if (artist.isNotEmpty()) {
+            "https://lrclib.net/api/get?track_name=$encTitle&artist_name=$encArtist"
+        } else {
+            "https://lrclib.net/api/get?track_name=$encTitle"
+        }
+
+        val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
+            requestMethod = "GET"
+            connectTimeout = 10000
+            readTimeout = 10000
+            setRequestProperty("User-Agent", "NadaKTV/1.3.0 (Android)")
+        }
+
+        val code = conn.responseCode
+        if (code == 404) {
+            throw Exception("Lirik tidak ditemukan. Coba periksa ejaan judul/artis.")
+        }
+        if (code != 200) {
+            throw Exception("Server lirik merespons kode $code")
+        }
+
+        val body = BufferedReader(InputStreamReader(conn.inputStream)).use { it.readText() }
+        conn.disconnect()
+
+        val json = JSONObject(body)
+        val syncedLrc = if (!json.isNull("syncedLyrics")) json.optString("syncedLyrics", "") else ""
+        val plainLrc = if (!json.isNull("plainLyrics")) json.optString("plainLyrics", "") else ""
+        val trackName = json.optString("trackName", title)
+        val artistName = json.optString("artistName", artist)
+
+        val lines: ArrayList<HashMap<String, Any>> = ArrayList()
+        var isSynced = false
+
+        if (syncedLrc.isNotBlank()) {
+            isSynced = true
+            val parsed = parseLrcText(syncedLrc)
+            lines.addAll(parsed)
+
+            // Simpan ke file .lrc lokal
+            val safeName = "${trackName}_${artistName}".replace(Regex("[^a-zA-Z0-9_-]"), "_")
+            val lrcDir = File(getExternalFilesDir(null), "lyrics")
+            if (!lrcDir.exists()) lrcDir.mkdirs()
+            val outFile = File(lrcDir, "$safeName.lrc")
+            outFile.writeText(syncedLrc)
+        } else if (plainLrc.isNotBlank()) {
+            val rawLines = plainLrc.split("\n")
+            for (i in rawLines.indices) {
+                val txt = rawLines[i].trim()
+                if (txt.isNotEmpty()) {
+                    val item = HashMap<String, Any>()
+                    item["timeMs"] = (i * 3000L)
+                    item["text"] = txt
+                    lines.add(item)
+                }
+            }
+        } else {
+            throw Exception("Lagu ditemukan, tetapi liriknya kosong.")
+        }
+
+        val resultMap = HashMap<String, Any>()
+        resultMap["lines"] = lines
+        resultMap["isSynced"] = isSynced
+        resultMap["trackName"] = trackName
+        resultMap["artistName"] = artistName
+        return resultMap
+    }
+
+    private fun parseLrcText(lrcContent: String): ArrayList<HashMap<String, Any>> {
+        val lines: ArrayList<HashMap<String, Any>> = ArrayList()
+        val regex = Regex("\\[(\\d{2}):(\\d{2})\\.(\\d{2,3})](.*)")
+        lrcContent.lineSequence().forEach { line ->
+            val match = regex.find(line)
+            if (match != null) {
+                val min = match.groupValues[1].toLong()
+                val sec = match.groupValues[2].toLong()
+                val msRaw = match.groupValues[3]
+                val ms = if (msRaw.length == 2) msRaw.toLong() * 10 else msRaw.toLong()
+                val timeMs = (min * 60 + sec) * 1000 + ms
+                val text = match.groupValues[4].trim()
+                if (text.isNotEmpty()) {
+                    val item = HashMap<String, Any>()
+                    item["timeMs"] = timeMs
+                    item["text"] = text
+                    lines.add(item)
+                }
+            }
+        }
+        lines.sortBy { it["timeMs"] as Long }
+        return lines
+    }
+
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
         val res = pendingResult ?: return
@@ -245,28 +362,10 @@ class MainActivity : FlutterActivity() {
 
             REQ_LRC -> {
                 try {
-                    val lines: ArrayList<HashMap<String, Any>> = ArrayList()
-                    contentResolver.openInputStream(uri)?.use { stream ->
-                        BufferedReader(InputStreamReader(stream)).forEachLine { line ->
-                            val regex = Regex("\\[(\\d{2}):(\\d{2})\\.(\\d{2,3})](.*)")
-                            val match = regex.find(line)
-                            if (match != null) {
-                                val min = match.groupValues[1].toLong()
-                                val sec = match.groupValues[2].toLong()
-                                val msRaw = match.groupValues[3]
-                                val ms = if (msRaw.length == 2) msRaw.toLong() * 10 else msRaw.toLong()
-                                val timeMs = (min * 60 + sec) * 1000 + ms
-                                val text = match.groupValues[4].trim()
-                                if (text.isNotEmpty()) {
-                                    val item = HashMap<String, Any>()
-                                    item["timeMs"] = timeMs
-                                    item["text"] = text
-                                    lines.add(item)
-                                }
-                            }
-                        }
-                    }
-                    lines.sortBy { it["timeMs"] as Long }
+                    val content = contentResolver.openInputStream(uri)?.use { stream ->
+                        BufferedReader(InputStreamReader(stream)).readText()
+                    } ?: ""
+                    val lines = parseLrcText(content)
                     res.success(lines)
                 } catch (e: Exception) {
                     res.error("LRC_ERR", "Gagal membaca LRC: ${e.message}", null)
@@ -405,7 +504,7 @@ class MainActivity : FlutterActivity() {
         codec.start()
 
         val vocalIn = FileInputStream(vocalWav)
-        vocalIn.skip(44) // Lewati WAV header
+        vocalIn.skip(44)
 
         val outFos = FileOutputStream(outFile)
         writeWavHeader(outFos, sampleRate, 1, 16, 0)
