@@ -86,7 +86,6 @@ class _NadaKtvHomeState extends State<NadaKtvHome> {
   int _durationMs = 1;
   double _micLevel = 0.0;
 
-  // Real-time Vocal Remover (0.0 = Normal, 1.0 = Total Vocal Cut)
   double _vocalCut = 0.0;
   double _musicVol = 0.8;
   double _vocalVol = 1.0;
@@ -285,8 +284,7 @@ class _NadaKtvHomeState extends State<NadaKtvHome> {
         return;
       }
 
-      // Tampilkan daftar pilihan agar user bisa memastikan lagu yang benar
-      final chosen = await showModalBottomSheet>(
+      final dynamic chosenRaw = await showModalBottomSheet(
         context: context,
         backgroundColor: const Color(0xFF1A0B2E),
         isScrollControlled: true,
@@ -348,7 +346,8 @@ class _NadaKtvHomeState extends State<NadaKtvHome> {
         ),
       );
 
-      if (chosen == null || !mounted) return;
+      if (chosenRaw == null || !mounted) return;
+      final chosen = Map<String, dynamic>.from(chosenRaw as Map);
 
       final applied = await _channel.invokeMapMethod<String, dynamic>('applySelectedLrc', {
         'syncedLyrics': chosen['syncedLyrics'] ?? '',
@@ -549,7 +548,6 @@ class _NadaKtvHomeState extends State<NadaKtvHome> {
               ],
             ),
             const SizedBox(height: 6),
-            // Real-Time Total Vocal Remover Control
             Row(
               children: [
                 const Icon(Icons.voice_over_off, size: 16, color: Color(0xFF00E5FF)),
