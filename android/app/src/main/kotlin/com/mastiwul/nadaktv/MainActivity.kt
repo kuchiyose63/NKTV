@@ -67,6 +67,8 @@ class MainActivity : FlutterActivity() {
     private var songDurationMs: Long = 1L
 
     @Volatile private var ytDlReady = false
+    @Volatile private var ytDownloadProgress: Float = 0f
+    @Volatile private var ytDownloadStatus: String = ""
     @Volatile private var isMusicPlaying = false
     @Volatile private var stopMusicThread = false
     @Volatile private var currentPositionMs: Long = 0L
@@ -174,6 +176,31 @@ class MainActivity : FlutterActivity() {
 
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, CHANNEL).setMethodCallHandler { call, result ->
             when (call.method) {
+                "saveYtApiKey" -> {
+                    val key = call.argument<String>("apiKey")?.trim() ?: ""
+                    val prefs = getSharedPreferences("nadaktv_prefs", Context.MODE_PRIVATE)
+                    if (key.isEmpty()) {
+                        prefs.edit().remove("yt_api_key").apply()
+                    } else {
+                        prefs.edit().putString("yt_api_key", key).apply()
+                    }
+                    result.success(true)
+                }
+
+                "getYtApiKey" -> {
+                    val prefs = getSharedPreferences("nadaktv_prefs", Context.MODE_PRIVATE)
+                    result.success(prefs.getString("yt_api_key", "") ?: "")
+                }
+
+                "getDownloadProgress" -> {
+                    result.success(
+                        mapOf(
+                            "progress" to ytDownloadProgress.toDouble(),
+                            "status" to ytDownloadStatus
+                        )
+                    )
+                }
+
                 "pickAudio" -> {
                     pendingResult = result
                     val intent = Intent(Intent.ACTION_GET_CONTENT).apply {
@@ -276,6 +303,11 @@ class MainActivity : FlutterActivity() {
                         result.error("YT_INVALID", "Masukkan kata kunci & YouTube API v3 Key", null)
                         return@setMethodCallHandler
                     }
+                    getSharedPreferences("nadaktv_prefs", Context.MODE_PRIVATE)
+                        .edit()
+                        .putString("yt_api_key", apiKey)
+                        .apply()
+
                     thread(start = true) {
                         try {
                             val encQ = URLEncoder.encode(query, "UTF-8")
@@ -316,6 +348,8 @@ class MainActivity : FlutterActivity() {
                         result.error("YT_DL_INVALID", "Video ID kosong", null)
                         return@setMethodCallHandler
                     }
+                    ytDownloadProgress = 0f
+                    ytDownloadStatus = "Menyiapkan yt-dlp..."
                     thread(start = true) {
                         try {
                             ensureYoutubeDlInit()
@@ -324,14 +358,24 @@ class MainActivity : FlutterActivity() {
                             val outTemplate = File(outDir, "${datePrefix()}_${safeTitle}.%(ext)s").absolutePath
 
                             val request = YoutubeDLRequest("https://youtu.be/$videoId").apply {
-                                addOption("--extractor-args", "youtube:player_client=android,web")
+                                addOption("--extractor-args", "youtube:player_client=tv,ios,mweb")
+                                addOption("-f", "bestaudio/best")
                                 addOption("-x")
                                 addOption("--audio-format", "mp3")
                                 addOption("--audio-quality", "192K")
                                 addOption("--no-playlist")
                                 addOption("-o", outTemplate)
                             }
-                            YoutubeDL.getInstance().execute(request)
+                            YoutubeDL.getInstance().execute(request) { progress, eta, _ ->
+                                ytDownloadProgress = progress.coerceIn(0f, 100f)
+                                ytDownloadStatus = if (progress >= 99.5f) {
+                                    "Mengonversi ke MP3..."
+                                } else {
+                                    "Mengunduh ${progress.toInt()}% (sisa ~${eta}d)"
+                                }
+                            }
+                            ytDownloadProgress = 100f
+                            ytDownloadStatus = "Selesai"
 
                             val newest = outDir.listFiles()
                                 ?.filter { it.isFile && (it.name.endsWith(".mp3") || it.name.endsWith(".m4a")) }
@@ -358,9 +402,11 @@ class MainActivity : FlutterActivity() {
                                     ))
                                 }
                             } else {
+                                ytDownloadStatus = "Gagal"
                                 runOnUiThread { result.error("YT_DL_EMPTY", "File hasil download tidak ditemukan", null) }
                             }
                         } catch (t: Throwable) {
+                            ytDownloadStatus = "Error"
                             runOnUiThread {
                                 result.error("YT_DL_ERR", "${t.javaClass.simpleName}: ${t.message ?: "Gagal mengunduh audio YouTube"}", null)
                             }
