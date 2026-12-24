@@ -356,29 +356,61 @@ class MainActivity : FlutterActivity() {
                             val safeTitle = titleRaw.replace(Regex("[^a-zA-Z0-9_-]"), "_").take(32)
                             val outDir = getInstrumentalDir()
                             val outTemplate = File(outDir, "${datePrefix()}_${safeTitle}.%(ext)s").absolutePath
+                            val startedAt = System.currentTimeMillis()
 
-                            val request = YoutubeDLRequest("https://youtu.be/$videoId").apply {
-                                addOption("--extractor-args", "youtube:player_client=tv,ios,mweb")
-                                addOption("-f", "bestaudio/best")
-                                addOption("-x")
-                                addOption("--audio-format", "mp3")
-                                addOption("--audio-quality", "192K")
-                                addOption("--no-playlist")
-                                addOption("-o", outTemplate)
-                            }
-                            YoutubeDL.getInstance().execute(request) { progress, eta, _ ->
-                                ytDownloadProgress = progress.coerceIn(0f, 100f)
-                                ytDownloadStatus = if (progress >= 99.5f) {
-                                    "Mengonversi ke MP3..."
-                                } else {
-                                    "Mengunduh ${progress.toInt()}% (sisa ~${eta}d)"
+                            val strategies: List<Pair<String, String?>> = listOf(
+                                "android_vr" to "youtube:player_client=android_vr",
+                                "web_embedded" to "youtube:player_client=web_embedded",
+                                "web_safari" to "youtube:player_client=web_safari",
+                                "default" to null
+                            )
+
+                            var downloaded = false
+                            var lastError: Throwable? = null
+
+                            for ((label, extractorArg) in strategies) {
+                                try {
+                                    ytDownloadProgress = 0f
+                                    ytDownloadStatus = "Mencoba jalur $label..."
+                                    val request = YoutubeDLRequest("https://youtu.be/$videoId").apply {
+                                        if (extractorArg != null) {
+                                            addOption("--extractor-args", extractorArg)
+                                        }
+                                        addOption("-f", "bestaudio/best")
+                                        addOption("-x")
+                                        addOption("--audio-format", "mp3")
+                                        addOption("--audio-quality", "192K")
+                                        addOption("--no-playlist")
+                                        addOption("-o", outTemplate)
+                                    }
+                                    YoutubeDL.getInstance().execute(request) { progress, eta, _ ->
+                                        ytDownloadProgress = progress.coerceIn(0f, 100f)
+                                        ytDownloadStatus = if (progress >= 99.5f) {
+                                            "Mengonversi ke MP3..."
+                                        } else {
+                                            "[$label] ${progress.toInt()}% (sisa ~${eta}d)"
+                                        }
+                                    }
+                                    downloaded = true
+                                    break
+                                } catch (t: Throwable) {
+                                    lastError = t
                                 }
                             }
+
+                            if (!downloaded) {
+                                throw lastError ?: Exception("Semua jalur download gagal")
+                            }
+
                             ytDownloadProgress = 100f
                             ytDownloadStatus = "Selesai"
 
                             val newest = outDir.listFiles()
-                                ?.filter { it.isFile && (it.name.endsWith(".mp3") || it.name.endsWith(".m4a")) }
+                                ?.filter {
+                                    it.isFile &&
+                                        (it.name.endsWith(".mp3") || it.name.endsWith(".m4a")) &&
+                                        it.lastModified() >= startedAt - 2000L
+                                }
                                 ?.maxByOrNull { it.lastModified() }
 
                             if (newest != null && newest.exists()) {
