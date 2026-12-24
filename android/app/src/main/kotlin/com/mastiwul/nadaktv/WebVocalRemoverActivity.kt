@@ -24,6 +24,9 @@ import java.io.File
 import java.io.FileOutputStream
 import java.net.HttpURLConnection
 import java.net.URL
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import kotlin.concurrent.thread
 
 class WebVocalRemoverActivity : Activity() {
@@ -38,6 +41,10 @@ class WebVocalRemoverActivity : Activity() {
         return dir
     }
 
+    private fun datePrefix(): String {
+        return SimpleDateFormat("yyyy-MM-dd_HHmm", Locale.US).format(Date())
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
@@ -46,7 +53,6 @@ class WebVocalRemoverActivity : Activity() {
             setBackgroundColor(0xFF090412.toInt())
         }
 
-        // Top Bar
         val topBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             setBackgroundColor(0xFF1A0B2E.toInt())
@@ -86,7 +92,6 @@ class WebVocalRemoverActivity : Activity() {
         }
 
         webView.addJavascriptInterface(BlobDownloader(), "NadaKTVBridge")
-
         webView.webViewClient = object : WebViewClient() {}
 
         webView.webChromeClient = object : WebChromeClient() {
@@ -112,10 +117,11 @@ class WebVocalRemoverActivity : Activity() {
             }
         }
 
-        webView.setDownloadListener(DownloadListener { url, _, contentDisposition, mimeType, _ ->
+        webView.setDownloadListener(DownloadListener { url, _, _, mimeType, _ ->
+            val stamp = datePrefix()
             if (url.startsWith("blob:")) {
-                val safeName = "NadaKTV_Web_${System.currentTimeMillis() % 10000}.mp3"
-                Toast.makeText(this, "Menyimpan file ke Koleksi NadaKTV...", Toast.LENGTH_SHORT).show()
+                val safeName = "${stamp}_WebAI.mp3"
+                Toast.makeText(this, "Menyimpan ke Koleksi Instrumental...", Toast.LENGTH_SHORT).show()
                 val js = """
                     (function() {
                         var xhr = new XMLHttpRequest();
@@ -135,12 +141,12 @@ class WebVocalRemoverActivity : Activity() {
                 """.trimIndent()
                 webView.evaluateJavascript(js, null)
             } else if (url.startsWith("data:")) {
-                val safeName = "NadaKTV_Web_${System.currentTimeMillis() % 10000}.mp3"
+                val safeName = "${stamp}_WebAI.mp3"
                 BlobDownloader().saveBase64(url, safeName)
             } else if (url.startsWith("http://") || url.startsWith("https://")) {
                 val ext = if (mimeType?.contains("wav") == true || url.endsWith(".wav")) "wav" else "mp3"
-                val fileName = "NadaKTV_Web_${System.currentTimeMillis() % 10000}.$ext"
-                Toast.makeText(this, "Mengunduh ke Koleksi NadaKTV...", Toast.LENGTH_SHORT).show()
+                val fileName = "${stamp}_WebAI.$ext"
+                Toast.makeText(this, "Mengunduh ke Koleksi Instrumental...", Toast.LENGTH_SHORT).show()
                 downloadHttpFile(url, fileName)
             }
         })
@@ -148,7 +154,6 @@ class WebVocalRemoverActivity : Activity() {
         root.addView(topBar)
         root.addView(webView)
         setContentView(root)
-
         webView.loadUrl("https://vocalremover.org")
     }
 
@@ -177,7 +182,7 @@ class WebVocalRemoverActivity : Activity() {
 
     private fun finishWithSavedFile(outFile: File) {
         runOnUiThread {
-            Toast.makeText(this, "Tersimpan offline: ${outFile.name}", Toast.LENGTH_SHORT).show()
+            Toast.makeText(this, "Tersimpan rapi: ${outFile.name}", Toast.LENGTH_SHORT).show()
             val data = Intent().apply {
                 putExtra("saved_path", outFile.absolutePath)
                 putExtra("saved_name", outFile.name)
@@ -221,11 +226,7 @@ class WebVocalRemoverActivity : Activity() {
     }
 
     override fun onBackPressed() {
-        if (webView.canGoBack()) {
-            webView.goBack()
-        } else {
-            super.onBackPressed()
-        }
+        if (webView.canGoBack()) webView.goBack() else super.onBackPressed()
     }
 
     override fun onDestroy() {
