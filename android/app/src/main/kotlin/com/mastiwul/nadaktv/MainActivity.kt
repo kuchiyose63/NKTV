@@ -27,6 +27,9 @@ import android.os.Build
 import android.os.Environment
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
+import com.yausername.ffmpeg.FFmpeg
+import com.yausername.youtubedl_android.YoutubeDL
+import com.yausername.youtubedl_android.YoutubeDLRequest
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
@@ -63,6 +66,7 @@ class MainActivity : FlutterActivity() {
     private var selectedSongTitle: String = "Musik_Karaoke"
     private var songDurationMs: Long = 1L
 
+    @Volatile private var ytDlReady = false
     @Volatile private var isMusicPlaying = false
     @Volatile private var stopMusicThread = false
     @Volatile private var currentPositionMs: Long = 0L
@@ -83,6 +87,13 @@ class MainActivity : FlutterActivity() {
 
     private var activeAudioTrack: AudioTrack? = null
     private var activeMonitorTrack: AudioTrack? = null
+
+    private fun ensureYoutubeDlInit() {
+        if (ytDlReady) return
+        YoutubeDL.getInstance().init(this)
+        FFmpeg.getInstance().init(this)
+        ytDlReady = true
+    }
 
     private fun getInstrumentalDir(): File {
         val publicMusic = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MUSIC)
@@ -293,6 +304,62 @@ class MainActivity : FlutterActivity() {
                     }
                 }
 
+                "downloadYouTubeAudio" -> {
+                    val videoId = call.argument<String>("videoId")?.trim() ?: ""
+                    val titleRaw = call.argument<String>("title")?.trim() ?: "YT_Audio"
+                    if (videoId.isEmpty()) {
+                        result.error("YT_DL_INVALID", "Video ID kosong", null)
+                        return@setMethodCallHandler
+                    }
+                    thread(start = true) {
+                        try {
+                            ensureYoutubeDlInit()
+                            val safeTitle = titleRaw.replace(Regex("[^a-zA-Z0-9_-]"), "_").take(32)
+                            val outDir = getInstrumentalDir()
+                            val outTemplate = File(outDir, "${datePrefix()}_${safeTitle}.%(ext)s").absolutePath
+
+                            val request = YoutubeDLRequest("https://youtu.be/$videoId").apply {
+                                addOption("-x")
+                                addOption("--audio-format", "mp3")
+                                addOption("--audio-quality", "192K")
+                                addOption("--no-playlist")
+                                addOption("-o", outTemplate)
+                            }
+                            YoutubeDL.getInstance().execute(request)
+
+                            val newest = outDir.listFiles()
+                                ?.filter { it.isFile && (it.name.endsWith(".mp3") || it.name.endsWith(".m4a")) }
+                                ?.maxByOrNull { it.lastModified() }
+
+                            if (newest != null && newest.exists()) {
+                                stopMusicThread = true
+                                isMusicPlaying = false
+                                selectedAudioUri = Uri.fromFile(newest)
+                                selectedSongTitle = newest.nameWithoutExtension
+                                currentPositionMs = 0L
+                                seekTargetMs = -1L
+
+                                val mmr = MediaMetadataRetriever()
+                                mmr.setDataSource(newest.absolutePath)
+                                songDurationMs = (mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 1L).coerceAtLeast(1L)
+                                mmr.release()
+
+                                runOnUiThread {
+                                    result.success(mapOf(
+                                        "title" to newest.name,
+                                        "path" to newest.absolutePath,
+                                        "duration" to songDurationMs.toInt()
+                                    ))
+                                }
+                            } else {
+                                runOnUiThread { result.error("YT_DL_EMPTY", "File hasil download tidak ditemukan", null) }
+                            }
+                        } catch (e: Exception) {
+                            runOnUiThread { result.error("YT_DL_ERR", e.message ?: "Gagal mengunduh audio YouTube", null) }
+                        }
+                    }
+                }
+
                 "searchLyricsList" -> {
                     val title = call.argument<String>("title")?.trim() ?: ""
                     val artist = call.argument<String>("artist")?.trim() ?: ""
@@ -330,7 +397,6 @@ class MainActivity : FlutterActivity() {
                             } else {
                                 "${trackName}_${artistName}".replace(Regex("[^a-zA-Z0-9_-]"), "_")
                             }
-                            // Simpan .lrc satu folder dengan file lagu di Music/NadaKTV/Instrumental/
                             File(getInstrumentalDir(), "$safeName.lrc").writeText(syncedLrc)
                         } else if (plainLrc.isNotBlank()) {
                             val rawLines = plainLrc.split("\n")
@@ -759,7 +825,6 @@ class MainActivity : FlutterActivity() {
                         val boost = micBoostGain
                         for (i in 0 until read) {
                             val raw = buffer[i].toFloat()
-                            // High-pass filter (~100Hz) untuk membersihkan dengungan angin/napas
                             val hp = 0.985f * (prevOut + raw - prevIn)
                             prevIn = raw
                             prevOut = hp
@@ -771,7 +836,6 @@ class MainActivity : FlutterActivity() {
                                 echoBuffer[echoIndex] = sample
                                 echoIndex = (echoIndex + 1) % delaySamples
                             }
-                            // Soft limiter agar suara keras tidak pecah/clipping
                             val limited = if (abs(sample) > 26000f) {
                                 val sign = if (sample >= 0f) 1f else -1f
                                 sign * (26000f + (abs(sample) - 26000f) * 0.25f)
@@ -1089,7 +1153,7 @@ class MainActivity : FlutterActivity() {
             requestMethod = "GET"
             connectTimeout = 10000
             readTimeout = 10000
-            setRequestProperty("User-Agent", "NadaKTV/1.9.1 (Android)")
+            setRequestProperty("User-Agent", "NadaKTV/1.10.0 (Android)")
         }
         if (conn.responseCode != 200) throw Exception("Server lirik merespons kode ${conn.responseCode}")
         val body = BufferedReader(InputStreamReader(conn.inputStream)).use { it.readText() }
