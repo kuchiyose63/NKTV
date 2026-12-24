@@ -18,21 +18,21 @@ class LyricLine {
   const LyricLine(this.timeMs, this.text);
 }
 
-const String appVersionName = String.fromEnvironment('APP_VERSION', defaultValue: '1.9.0');
-const String appVersionCode = String.fromEnvironment('APP_CODE', defaultValue: '11');
+const String appVersionName = String.fromEnvironment('APP_VERSION', defaultValue: '1.9.1');
+const String appVersionCode = String.fromEnvironment('APP_CODE', defaultValue: '12');
 
 const List<VersionEntry> versionHistory = [
   VersionEntry(
+    '1.9.1',
+    'Folder publik Music/NadaKTV/, SnackBar otomatis hilang 3 detik, banner Stop Rekaman di layar utama, Mic UNPROCESSED + High-Pass Filter + Soft Limiter, Lirik Highlight Wipe (ShaderMask), & Sync Offset ±0.5s.',
+  ),
+  VersionEntry(
     '1.9.0',
-    'Kompresi rekaman & mix ke M4A/AAC (hemat ~90% ukuran file), Mic Boost 2.2x + dialog slider Mix (Musik/Vokal), Live Mic Monitor ala Smule, dan pilihan Audio Output (Otomatis / Speaker HP / Bluetooth).',
+    'Kompresi rekaman & mix ke M4A/AAC, Mic Boost, Live Mic Monitor ala Smule, dan pilihan Audio Output (Otomatis / Speaker HP / Bluetooth).',
   ),
   VersionEntry(
     '1.8.1',
-    'Menambahkan tombol Cari YT (YouTube Data API v3) tanpa menyimpan kredensial/API key di repository.',
-  ),
-  VersionEntry(
-    '1.8.0',
-    'Penamaan otomatis berbasis tanggal (YYYY-MM-DD_HHmm), Koleksi 2 Tab (Instrumental & Rekaman), rekaman tersimpan rapi tanpa auto-play, serta Search LRC + Pick LRC manual.',
+    'Menambahkan tombol Cari YT (YouTube Data API v3) tanpa menyimpan kredensial di repository.',
   ),
 ];
 
@@ -73,8 +73,11 @@ class _NadaKtvHomeState extends State<NadaKtvHome> {
   bool _hasRecording = false;
   bool _isMixing = false;
   bool _isSearchingLrc = false;
+  bool _isPreviewPlaying = false;
+  String _previewName = '';
 
   int _positionMs = 0;
+  int _lyricOffsetMs = 0;
   int _durationMs = 1;
   double _micLevel = 0.0;
   double _musicGain = 1.0;
@@ -96,7 +99,7 @@ class _NadaKtvHomeState extends State<NadaKtvHome> {
   void initState() {
     super.initState();
     _syncMicOptions();
-    _pollTimer = Timer.periodic(const Duration(milliseconds: 150), (_) => _pollState());
+    _pollTimer = Timer.periodic(const Duration(milliseconds: 100), (_) => _pollState());
   }
 
   @override
@@ -105,6 +108,8 @@ class _NadaKtvHomeState extends State<NadaKtvHome> {
     _scrollController.dispose();
     super.dispose();
   }
+
+  int get _effectivePosMs => (_positionMs + _lyricOffsetMs).clamp(0, 99999999);
 
   Future<void> _pollState() async {
     try {
@@ -115,6 +120,8 @@ class _NadaKtvHomeState extends State<NadaKtvHome> {
       final newPlay = res['isPlaying'] as bool? ?? false;
       final newRec = res['isRecording'] as bool? ?? false;
       final newLvl = (res['micLevel'] as num?)?.toDouble() ?? 0.0;
+      final newPrev = res['isPreviewPlaying'] as bool? ?? false;
+      final newPrevName = res['previewName'] as String? ?? '';
 
       setState(() {
         _positionMs = newPos;
@@ -122,25 +129,28 @@ class _NadaKtvHomeState extends State<NadaKtvHome> {
         _isPlaying = newPlay;
         _isRecording = newRec;
         _micLevel = newLvl;
+        _isPreviewPlaying = newPrev;
+        _previewName = newPrevName;
       });
 
       final idx = _activeLyricIndex();
       if (idx != _lastActiveIndex && _lyrics.length > 1 && _scrollController.hasClients) {
         _lastActiveIndex = idx;
-        final targetOffset = (idx * 52.0 - 120.0).clamp(0.0, _scrollController.position.maxScrollExtent);
+        final targetOffset = (idx * 58.0 - 110.0).clamp(0.0, _scrollController.position.maxScrollExtent);
         _scrollController.animateTo(
           targetOffset,
-          duration: const Duration(milliseconds: 280),
-          curve: Curves.easeOut,
+          duration: const Duration(milliseconds: 380),
+          curve: Curves.easeOutCubic,
         );
       }
     } catch (_) {}
   }
 
   int _activeLyricIndex() {
+    final pos = _effectivePosMs;
     int active = 0;
     for (int i = 0; i < _lyrics.length; i++) {
-      if (_lyrics[i].timeMs <= _positionMs) {
+      if (_lyrics[i].timeMs <= pos) {
         active = i;
       } else {
         break;
@@ -149,11 +159,25 @@ class _NadaKtvHomeState extends State<NadaKtvHome> {
     return active;
   }
 
+  double _activeLineProgress(int idx) {
+    if (idx < 0 || idx >= _lyrics.length) return 0.0;
+    final start = _lyrics[idx].timeMs;
+    final end = (idx + 1 < _lyrics.length) ? _lyrics[idx + 1].timeMs : (start + 4000);
+    final dur = (end - start).clamp(500, 15000);
+    return ((_effectivePosMs - start) / dur).clamp(0.0, 1.0);
+  }
+
   void _showSnack(String msg, {SnackBarAction? action}) {
     if (!mounted) return;
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(content: Text(msg), action: action),
-    );
+    ScaffoldMessenger.of(context)
+      ..clearSnackBars()
+      ..showSnackBar(
+        SnackBar(
+          content: Text(msg),
+          duration: const Duration(seconds: 3),
+          action: action,
+        ),
+      );
   }
 
   Future<void> _syncMicOptions() async {
@@ -163,12 +187,13 @@ class _NadaKtvHomeState extends State<NadaKtvHome> {
         'echoCancel': _echoCancel,
         'reverb': _reverb,
         'liveMonitor': _liveMonitor,
-        'micBoost': 2.2,
+        'micBoost': 2.8,
       });
     } catch (_) {}
   }
 
   Future<void> _setAudioOutputMode(String mode) async {
+    HapticFeedback.selectionClick();
     setState(() => _audioOutputMode = mode);
     try {
       await _channel.invokeMethod('setAudioOutputMode', {'mode': mode});
@@ -179,6 +204,14 @@ class _NadaKtvHomeState extends State<NadaKtvHome> {
     setState(() => _musicGain = val);
     try {
       await _channel.invokeMethod('setMusicGain', {'gain': val});
+    } catch (_) {}
+  }
+
+  Future<void> _stopPreview() async {
+    HapticFeedback.lightImpact();
+    try {
+      await _channel.invokeMethod('stopPreview');
+      if (mounted) setState(() { _isPreviewPlaying = false; _previewName = ''; });
     } catch (_) {}
   }
 
@@ -228,7 +261,7 @@ class _NadaKtvHomeState extends State<NadaKtvHome> {
           _positionMs = 0;
           _isPlaying = false;
         });
-        _showSnack('Tersimpan di Koleksi → Instrumental: $_songTitle');
+        _showSnack('Tersimpan di Music/NadaKTV/Instrumental: $_songTitle');
       }
     } on PlatformException catch (e) {
       _showSnack(e.message ?? 'Gagal membuka Web AI Vocal Remover');
@@ -263,7 +296,7 @@ class _NadaKtvHomeState extends State<NadaKtvHome> {
               style: const TextStyle(color: Colors.white),
               decoration: const InputDecoration(
                 labelText: 'YouTube Data API v3 Key',
-                hintText: 'Masukkan API key di aplikasi (tidak disimpan di repo)',
+                hintText: 'Tempel API key (tidak disimpan di repo)',
                 labelStyle: TextStyle(color: Colors.white70),
               ),
             ),
@@ -378,7 +411,7 @@ class _NadaKtvHomeState extends State<NadaKtvHome> {
               children: [
                 const SizedBox(height: 10),
                 const Text(
-                  'Koleksi Offline NadaKTV',
+                  'Koleksi (Music/NadaKTV)',
                   style: TextStyle(color: Colors.white, fontWeight: FontWeight.bold, fontSize: 16),
                 ),
                 const TabBar(
@@ -437,7 +470,7 @@ class _NadaKtvHomeState extends State<NadaKtvHome> {
             color: isRecordingTab ? const Color(0xFFE0B0FF) : const Color(0xFF00E5FF),
           ),
           title: Text(name, style: const TextStyle(color: Colors.white, fontSize: 13)),
-          subtitle: Text('${(kb / 1024).toStringAsFixed(1)} MB • Offline', style: const TextStyle(color: Colors.white54, fontSize: 11)),
+          subtitle: Text('${(kb / 1024).toStringAsFixed(1)} MB • Music/NadaKTV', style: const TextStyle(color: Colors.white54, fontSize: 11)),
           trailing: IconButton(
             icon: const Icon(Icons.delete_outline, color: Colors.redAccent, size: 20),
             onPressed: () async {
@@ -456,7 +489,6 @@ class _NadaKtvHomeState extends State<NadaKtvHome> {
             if (isRecordingTab) {
               try {
                 await _channel.invokeMethod('playFileByPath', {'path': path});
-                _showSnack('Memutar rekaman: $name');
               } on PlatformException catch (e) {
                 _showSnack(e.message ?? 'Gagal memutar rekaman');
               }
@@ -470,7 +502,7 @@ class _NadaKtvHomeState extends State<NadaKtvHome> {
                     _positionMs = 0;
                     _isPlaying = false;
                   });
-                  _showSnack('Dimuat dari Koleksi Instrumental!');
+                  _showSnack('Dimuat dari Music/NadaKTV/Instrumental!');
                 }
               } on PlatformException catch (e) {
                 _showSnack(e.message ?? 'Gagal memuat file');
@@ -483,8 +515,8 @@ class _NadaKtvHomeState extends State<NadaKtvHome> {
   }
 
   Future<void> _showMixDialog() async {
-    double mVol = 0.7;
-    double vVol = 1.8;
+    double mVol = 0.65;
+    double vVol = 1.6;
 
     final ok = await showDialog<bool>(
       context: context,
@@ -512,7 +544,7 @@ class _NadaKtvHomeState extends State<NadaKtvHome> {
                 onChanged: (v) => setDlg(() => vVol = v),
               ),
               const Text(
-                'Hasil disimpan terkompresi .M4A (~3–4 MB) di Koleksi → Rekaman.',
+                'Tersimpan terkompresi .M4A di Music/NadaKTV/Recordings.',
                 style: TextStyle(color: Colors.white54, fontSize: 11),
               ),
             ],
@@ -540,7 +572,7 @@ class _NadaKtvHomeState extends State<NadaKtvHome> {
         'vocalVol': vVol,
       });
       _showSnack(
-        'Mix M4A tersimpan rapi di Koleksi → Rekaman',
+        'Mix tersimpan di Music/NadaKTV/Recordings',
         action: SnackBarAction(
           label: 'Buka',
           textColor: const Color(0xFF00E5FF),
@@ -704,9 +736,10 @@ class _NadaKtvHomeState extends State<NadaKtvHome> {
         if (parsed.isNotEmpty) {
           setState(() {
             _lyrics = parsed;
+            _lyricOffsetMs = 0;
             _lastActiveIndex = -1;
           });
-          _showSnack('Dimuat (${isSynced ? "Synced .LRC" : "Plain Text"}): ${chosen['trackName']}');
+          _showSnack('Disimpan & dimuat (${isSynced ? ".LRC" : "TXT"}): ${chosen['trackName']}');
         }
       }
     } on PlatformException catch (e) {
@@ -717,6 +750,7 @@ class _NadaKtvHomeState extends State<NadaKtvHome> {
   }
 
   Future<void> _togglePlayPause() async {
+    HapticFeedback.lightImpact();
     try {
       final playing = await _channel.invokeMethod<bool>('playPauseMusic');
       if (playing != null && mounted) setState(() => _isPlaying = playing);
@@ -726,6 +760,7 @@ class _NadaKtvHomeState extends State<NadaKtvHome> {
   }
 
   Future<void> _toggleRecord() async {
+    HapticFeedback.mediumImpact();
     try {
       await _syncMicOptions();
       final res = await _channel.invokeMapMethod<String, dynamic>('toggleRecord');
@@ -737,7 +772,7 @@ class _NadaKtvHomeState extends State<NadaKtvHome> {
         });
         if (!rec) {
           _showSnack(
-            'Tersimpan (.M4A) di Koleksi → Rekaman',
+            'Tersimpan (.M4A) di Music/NadaKTV/Recordings',
             action: SnackBarAction(
               label: 'Buka',
               textColor: const Color(0xFF00E5FF),
@@ -925,34 +960,40 @@ class _NadaKtvHomeState extends State<NadaKtvHome> {
                   label: const Text('Live Monitor', style: TextStyle(fontSize: 11)),
                   selected: _liveMonitor,
                   selectedColor: const Color(0xFF00E5FF).withValues(alpha: 0.3),
-                  onSelected: _isRecording ? null : (v) { setState(() => _liveMonitor = v); _syncMicOptions(); },
+                  onSelected: _isRecording ? null : (v) { HapticFeedback.selectionClick(); setState(() => _liveMonitor = v); _syncMicOptions(); },
                 ),
                 FilterChip(
                   label: const Text('Noise Cut', style: TextStyle(fontSize: 11)),
                   selected: _noiseCut,
-                  onSelected: _isRecording ? null : (v) { setState(() => _noiseCut = v); _syncMicOptions(); },
+                  onSelected: _isRecording ? null : (v) { HapticFeedback.selectionClick(); setState(() => _noiseCut = v); _syncMicOptions(); },
                 ),
                 FilterChip(
                   label: const Text('Echo Cancel', style: TextStyle(fontSize: 11)),
                   selected: _echoCancel,
-                  onSelected: _isRecording ? null : (v) { setState(() => _echoCancel = v); _syncMicOptions(); },
+                  onSelected: _isRecording ? null : (v) { HapticFeedback.selectionClick(); setState(() => _echoCancel = v); _syncMicOptions(); },
                 ),
                 FilterChip(
                   label: const Text('Reverb', style: TextStyle(fontSize: 11)),
                   selected: _reverb,
-                  onSelected: _isRecording ? null : (v) { setState(() => _reverb = v); _syncMicOptions(); },
+                  onSelected: _isRecording ? null : (v) { HapticFeedback.selectionClick(); setState(() => _reverb = v); _syncMicOptions(); },
                 ),
               ],
             ),
-            if (_isRecording) ...[
-              const SizedBox(height: 6),
-              LinearProgressIndicator(
-                value: _micLevel,
-                color: const Color(0xFF00E5FF),
-                backgroundColor: Colors.white12,
-                minHeight: 5,
-              ),
-            ],
+            AnimatedSize(
+              duration: const Duration(milliseconds: 220),
+              curve: Curves.easeOutCubic,
+              child: _isRecording
+                  ? Padding(
+                      padding: const EdgeInsets.only(top: 6),
+                      child: LinearProgressIndicator(
+                        value: _micLevel,
+                        color: const Color(0xFF00E5FF),
+                        backgroundColor: Colors.white12,
+                        minHeight: 5,
+                      ),
+                    )
+                  : const SizedBox.shrink(),
+            ),
             const SizedBox(height: 6),
             Expanded(
               child: Container(
@@ -962,28 +1003,117 @@ class _NadaKtvHomeState extends State<NadaKtvHome> {
                   color: Colors.white.withValues(alpha: 0.05),
                   borderRadius: BorderRadius.circular(16),
                 ),
-                child: ListView.builder(
-                  controller: _scrollController,
-                  itemCount: _lyrics.length,
-                  itemBuilder: (ctx, idx) {
-                    final isCurrent = idx == activeIdx;
-                    return Padding(
-                      padding: const EdgeInsets.symmetric(vertical: 8),
-                      child: Text(
-                        _lyrics[idx].text,
-                        textAlign: TextAlign.center,
-                        style: TextStyle(
-                          color: isCurrent ? const Color(0xFF00E5FF) : Colors.white38,
-                          fontSize: isCurrent ? 22 : 16,
-                          fontWeight: isCurrent ? FontWeight.bold : FontWeight.normal,
+                child: Column(
+                  children: [
+                    Row(
+                      mainAxisAlignment: MainAxisAlignment.end,
+                      children: [
+                        Text(
+                          'Sync: ${(_lyricOffsetMs / 1000).toStringAsFixed(1)}s',
+                          style: const TextStyle(color: Colors.white54, fontSize: 11),
                         ),
+                        IconButton(
+                          icon: const Icon(Icons.remove_circle_outline, size: 18, color: Colors.white70),
+                          onPressed: () => setState(() => _lyricOffsetMs -= 500),
+                        ),
+                        IconButton(
+                          icon: const Icon(Icons.add_circle_outline, size: 18, color: Colors.white70),
+                          onPressed: () => setState(() => _lyricOffsetMs += 500),
+                        ),
+                      ],
+                    ),
+                    Expanded(
+                      child: ListView.builder(
+                        controller: _scrollController,
+                        itemCount: _lyrics.length,
+                        itemBuilder: (ctx, idx) {
+                          final isCurrent = idx == activeIdx;
+                          final progress = isCurrent ? _activeLineProgress(idx) : 0.0;
+                          return Padding(
+                            padding: const EdgeInsets.symmetric(vertical: 8),
+                            child: AnimatedScale(
+                              scale: isCurrent ? 1.06 : 0.96,
+                              duration: const Duration(milliseconds: 280),
+                              curve: Curves.easeOutCubic,
+                              child: AnimatedOpacity(
+                                opacity: isCurrent ? 1.0 : 0.42,
+                                duration: const Duration(milliseconds: 280),
+                                child: isCurrent
+                                    ? ShaderMask(
+                                        blendMode: BlendMode.srcIn,
+                                        shaderCallback: (bounds) => LinearGradient(
+                                          begin: Alignment.centerLeft,
+                                          end: Alignment.centerRight,
+                                          stops: [
+                                            (progress - 0.02).clamp(0.0, 1.0),
+                                            (progress + 0.02).clamp(0.0, 1.0),
+                                          ],
+                                          colors: const [Color(0xFF00E5FF), Colors.white],
+                                        ).createShader(bounds),
+                                        child: Text(
+                                          _lyrics[idx].text,
+                                          textAlign: TextAlign.center,
+                                          style: const TextStyle(
+                                            fontSize: 22,
+                                            fontWeight: FontWeight.bold,
+                                            color: Colors.white,
+                                          ),
+                                        ),
+                                      )
+                                    : Text(
+                                        _lyrics[idx].text,
+                                        textAlign: TextAlign.center,
+                                        style: const TextStyle(
+                                          color: Colors.white,
+                                          fontSize: 16,
+                                          fontWeight: FontWeight.normal,
+                                        ),
+                                      ),
+                              ),
+                            ),
+                          );
+                        },
                       ),
-                    );
-                  },
+                    ),
+                  ],
                 ),
               ),
             ),
-            const SizedBox(height: 6),
+            AnimatedSwitcher(
+              duration: const Duration(milliseconds: 240),
+              child: _isPreviewPlaying
+                  ? Container(
+                      key: const ValueKey('preview_bar'),
+                      margin: const EdgeInsets.only(top: 6),
+                      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+                      decoration: BoxDecoration(
+                        color: const Color(0xFF00897B).withValues(alpha: 0.25),
+                        borderRadius: BorderRadius.circular(12),
+                        border: Border.all(color: const Color(0xFF00E5FF).withValues(alpha: 0.4)),
+                      ),
+                      child: Row(
+                        children: [
+                          const Icon(Icons.graphic_eq, color: Color(0xFF00E5FF), size: 18),
+                          const SizedBox(width: 8),
+                          Expanded(
+                            child: Text(
+                              'Memutar: $_previewName',
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: const TextStyle(color: Colors.white, fontSize: 12),
+                            ),
+                          ),
+                          TextButton.icon(
+                            onPressed: _stopPreview,
+                            icon: const Icon(Icons.stop, color: Colors.redAccent, size: 18),
+                            label: const Text('Stop', style: TextStyle(color: Colors.redAccent, fontWeight: FontWeight.bold)),
+                          ),
+                        ],
+                      ),
+                    )
+                  : const SizedBox.shrink(),
+            ),
+            const SizedBox(height: 4),
             Slider(
               value: _positionMs.toDouble().clamp(0, _durationMs.toDouble()),
               min: 0,
