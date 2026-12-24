@@ -25,6 +25,7 @@ import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
 import org.json.JSONArray
+import org.json.JSONObject
 import java.io.BufferedReader
 import java.io.File
 import java.io.FileInputStream
@@ -188,6 +189,46 @@ class MainActivity : FlutterActivity() {
                         result.success(mapOf("title" to f.name, "duration" to songDurationMs.toInt()))
                     } catch (e: Exception) {
                         result.error("LOAD_ERR", e.message ?: "Gagal memuat file", null)
+                    }
+                }
+
+                "searchYouTube" -> {
+                    val query = call.argument<String>("query")?.trim() ?: ""
+                    val apiKey = call.argument<String>("apiKey")?.trim() ?: ""
+                    if (query.isEmpty() || apiKey.isEmpty()) {
+                        result.error("YT_INVALID", "Masukkan kata kunci & YouTube API v3 Key", null)
+                        return@setMethodCallHandler
+                    }
+                    thread(start = true) {
+                        try {
+                            val encQ = URLEncoder.encode(query, "UTF-8")
+                            val urlStr = "https://www.googleapis.com/youtube/v3/search?part=snippet&type=video&maxResults=10&q=$encQ&key=$apiKey"
+                            val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
+                                requestMethod = "GET"
+                                connectTimeout = 10000
+                                readTimeout = 10000
+                            }
+                            if (conn.responseCode != 200) throw Exception("YouTube API error HTTP ${conn.responseCode}")
+                            val body = BufferedReader(InputStreamReader(conn.inputStream)).use { it.readText() }
+                            conn.disconnect()
+
+                            val items = JSONObject(body).optJSONArray("items") ?: JSONArray()
+                            val list = ArrayList<HashMap<String, Any>>()
+                            for (i in 0 until items.length()) {
+                                val obj = items.getJSONObject(i)
+                                val videoId = obj.optJSONObject("id")?.optString("videoId", "") ?: ""
+                                val snippet = obj.optJSONObject("snippet") ?: continue
+                                if (videoId.isEmpty()) continue
+                                list.add(hashMapOf(
+                                    "videoId" to videoId,
+                                    "title" to snippet.optString("title", "-"),
+                                    "channel" to snippet.optString("channelTitle", "-")
+                                ))
+                            }
+                            runOnUiThread { result.success(list) }
+                        } catch (e: Exception) {
+                            runOnUiThread { result.error("YT_ERR", e.message ?: "Gagal mencari di YouTube", null) }
+                        }
                     }
                 }
 
@@ -542,7 +583,7 @@ class MainActivity : FlutterActivity() {
             requestMethod = "GET"
             connectTimeout = 10000
             readTimeout = 10000
-            setRequestProperty("User-Agent", "NadaKTV/1.8.0 (Android)")
+            setRequestProperty("User-Agent", "NadaKTV/1.8.1 (Android)")
         }
 
         if (conn.responseCode != 200) throw Exception("Server lirik merespons kode ${conn.responseCode}")
