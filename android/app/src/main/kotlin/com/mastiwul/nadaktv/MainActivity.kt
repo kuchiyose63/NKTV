@@ -298,8 +298,8 @@ class MainActivity : FlutterActivity() {
                                 ))
                             }
                             runOnUiThread { result.success(list) }
-                        } catch (e: Exception) {
-                            runOnUiThread { result.error("YT_ERR", e.message ?: "Gagal mencari di YouTube", null) }
+                        } catch (t: Throwable) {
+                            runOnUiThread { result.error("YT_ERR", "${t.javaClass.simpleName}: ${t.message ?: "Gagal mencari di YouTube"}", null) }
                         }
                     }
                 }
@@ -354,8 +354,10 @@ class MainActivity : FlutterActivity() {
                             } else {
                                 runOnUiThread { result.error("YT_DL_EMPTY", "File hasil download tidak ditemukan", null) }
                             }
-                        } catch (e: Exception) {
-                            runOnUiThread { result.error("YT_DL_ERR", e.message ?: "Gagal mengunduh audio YouTube", null) }
+                        } catch (t: Throwable) {
+                            runOnUiThread {
+                                result.error("YT_DL_ERR", "${t.javaClass.simpleName}: ${t.message ?: "Gagal mengunduh audio YouTube"}", null)
+                            }
                         }
                     }
                 }
