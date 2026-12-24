@@ -18,25 +18,21 @@ class LyricLine {
   const LyricLine(this.timeMs, this.text);
 }
 
-const String appVersionName = String.fromEnvironment('APP_VERSION', defaultValue: '1.8.1');
-const String appVersionCode = String.fromEnvironment('APP_CODE', defaultValue: '10');
+const String appVersionName = String.fromEnvironment('APP_VERSION', defaultValue: '1.9.0');
+const String appVersionCode = String.fromEnvironment('APP_CODE', defaultValue: '11');
 
 const List<VersionEntry> versionHistory = [
+  VersionEntry(
+    '1.9.0',
+    'Kompresi rekaman & mix ke M4A/AAC (hemat ~90% ukuran file), Mic Boost 2.2x + dialog slider Mix (Musik/Vokal), Live Mic Monitor ala Smule, dan pilihan Audio Output (Otomatis / Speaker HP / Bluetooth).',
+  ),
   VersionEntry(
     '1.8.1',
     'Menambahkan tombol Cari YT (YouTube Data API v3) tanpa menyimpan kredensial/API key di repository.',
   ),
   VersionEntry(
     '1.8.0',
-    'Penamaan otomatis berbasis tanggal (YYYY-MM-DD_HHmm), Koleksi 2 Tab (Instrumental & Rekaman), rekaman tersimpan rapi tanpa auto-play, dan tetap mempertahankan Search LRC + Pick LRC manual.',
-  ),
-  VersionEntry(
-    '1.7.0',
-    'Tahap 8: In-App WebView Vocal Remover (vocalremover.org) dengan auto-download ke Koleksi Offline.',
-  ),
-  VersionEntry(
-    '1.0.0',
-    'Kerangka awal Flutter NadaKTV, adaptive icon, menu About & Version History, serta auto-release GitHub Actions.',
+    'Penamaan otomatis berbasis tanggal (YYYY-MM-DD_HHmm), Koleksi 2 Tab (Instrumental & Rekaman), rekaman tersimpan rapi tanpa auto-play, serta Search LRC + Pick LRC manual.',
   ),
 ];
 
@@ -83,9 +79,11 @@ class _NadaKtvHomeState extends State<NadaKtvHome> {
   double _micLevel = 0.0;
   double _musicGain = 1.0;
 
-  bool _noiseCut = true;
-  bool _echoCancel = true;
+  bool _noiseCut = false;
+  bool _echoCancel = false;
   bool _reverb = false;
+  bool _liveMonitor = false;
+  String _audioOutputMode = 'auto';
 
   List<LyricLine> _lyrics = [
     const LyricLine(0, 'Pilih MP3 & LRC lokal, atau ketuk Lirik untuk cari online'),
@@ -164,7 +162,16 @@ class _NadaKtvHomeState extends State<NadaKtvHome> {
         'noiseCut': _noiseCut,
         'echoCancel': _echoCancel,
         'reverb': _reverb,
+        'liveMonitor': _liveMonitor,
+        'micBoost': 2.2,
       });
+    } catch (_) {}
+  }
+
+  Future<void> _setAudioOutputMode(String mode) async {
+    setState(() => _audioOutputMode = mode);
+    try {
+      await _channel.invokeMethod('setAudioOutputMode', {'mode': mode});
     } catch (_) {}
   }
 
@@ -475,6 +482,78 @@ class _NadaKtvHomeState extends State<NadaKtvHome> {
     );
   }
 
+  Future<void> _showMixDialog() async {
+    double mVol = 0.7;
+    double vVol = 1.8;
+
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setDlg) => AlertDialog(
+          backgroundColor: const Color(0xFF1A0B2E),
+          title: const Text('Mix Karaoke (M4A/AAC)', style: TextStyle(color: Colors.white)),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text('Volume Musik: ${(mVol * 100).toInt()}%', style: const TextStyle(color: Colors.white70, fontSize: 12)),
+              Slider(
+                value: mVol,
+                min: 0.1,
+                max: 1.5,
+                onChanged: (v) => setDlg(() => mVol = v),
+              ),
+              Text('Volume Vokal: ${(vVol * 100).toInt()}%', style: const TextStyle(color: Color(0xFF00E5FF), fontSize: 12)),
+              Slider(
+                value: vVol,
+                min: 0.5,
+                max: 3.0,
+                activeColor: const Color(0xFF00E5FF),
+                onChanged: (v) => setDlg(() => vVol = v),
+              ),
+              const Text(
+                'Hasil disimpan terkompresi .M4A (~3–4 MB) di Koleksi → Rekaman.',
+                style: TextStyle(color: Colors.white54, fontSize: 11),
+              ),
+            ],
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx, false),
+              child: const Text('Batal', style: TextStyle(color: Colors.white54)),
+            ),
+            FilledButton.icon(
+              onPressed: () => Navigator.pop(ctx, true),
+              icon: const Icon(Icons.multitrack_audio, size: 18),
+              label: const Text('Mix & Simpan'),
+            ),
+          ],
+        ),
+      ),
+    );
+
+    if (ok != true) return;
+    setState(() => _isMixing = true);
+    try {
+      await _channel.invokeMethod<String>('mixKaraoke', {
+        'musicVol': mVol,
+        'vocalVol': vVol,
+      });
+      _showSnack(
+        'Mix M4A tersimpan rapi di Koleksi → Rekaman',
+        action: SnackBarAction(
+          label: 'Buka',
+          textColor: const Color(0xFF00E5FF),
+          onPressed: () => _showSavedCollection(initialTab: 1),
+        ),
+      );
+    } on PlatformException catch (e) {
+      _showSnack(e.message ?? 'Gagal menggabungkan audio');
+    } finally {
+      if (mounted) setState(() => _isMixing = false);
+    }
+  }
+
   Future<void> _showSearchLyricsDialog() async {
     final titleCtrl = TextEditingController();
     final artistCtrl = TextEditingController();
@@ -658,7 +737,7 @@ class _NadaKtvHomeState extends State<NadaKtvHome> {
         });
         if (!rec) {
           _showSnack(
-            'Tersimpan rapi di Koleksi → Rekaman',
+            'Tersimpan (.M4A) di Koleksi → Rekaman',
             action: SnackBarAction(
               label: 'Buka',
               textColor: const Color(0xFF00E5FF),
@@ -669,28 +748,6 @@ class _NadaKtvHomeState extends State<NadaKtvHome> {
       }
     } on PlatformException catch (e) {
       _showSnack(e.message ?? 'Gagal mengakses mikrofon');
-    }
-  }
-
-  Future<void> _mixKaraoke() async {
-    setState(() => _isMixing = true);
-    try {
-      await _channel.invokeMethod<String>('mixKaraoke', {
-        'musicVol': 0.8,
-        'vocalVol': 1.0,
-      });
-      _showSnack(
-        'Mix tersimpan rapi di Koleksi → Rekaman',
-        action: SnackBarAction(
-          label: 'Buka',
-          textColor: const Color(0xFF00E5FF),
-          onPressed: () => _showSavedCollection(initialTab: 1),
-        ),
-      );
-    } on PlatformException catch (e) {
-      _showSnack(e.message ?? 'Gagal menggabungkan audio');
-    } finally {
-      if (mounted) setState(() => _isMixing = false);
     }
   }
 
@@ -830,7 +887,7 @@ class _NadaKtvHomeState extends State<NadaKtvHome> {
                 ),
               ],
             ),
-            const SizedBox(height: 6),
+            const SizedBox(height: 4),
             Row(
               children: [
                 const Icon(Icons.volume_up, size: 16, color: Colors.white70),
@@ -850,10 +907,26 @@ class _NadaKtvHomeState extends State<NadaKtvHome> {
                 ),
               ],
             ),
+            SegmentedButton<String>(
+              segments: const [
+                ButtonSegment(value: 'auto', label: Text('Otomatis', style: TextStyle(fontSize: 11))),
+                ButtonSegment(value: 'speaker', label: Text('Speaker HP', style: TextStyle(fontSize: 11))),
+                ButtonSegment(value: 'bluetooth', label: Text('Bluetooth', style: TextStyle(fontSize: 11))),
+              ],
+              selected: {_audioOutputMode},
+              onSelectionChanged: (s) => _setAudioOutputMode(s.first),
+            ),
+            const SizedBox(height: 4),
             Wrap(
               spacing: 6,
               alignment: WrapAlignment.center,
               children: [
+                FilterChip(
+                  label: const Text('Live Monitor', style: TextStyle(fontSize: 11)),
+                  selected: _liveMonitor,
+                  selectedColor: const Color(0xFF00E5FF).withValues(alpha: 0.3),
+                  onSelected: _isRecording ? null : (v) { setState(() => _liveMonitor = v); _syncMicOptions(); },
+                ),
                 FilterChip(
                   label: const Text('Noise Cut', style: TextStyle(fontSize: 11)),
                   selected: _noiseCut,
@@ -880,7 +953,7 @@ class _NadaKtvHomeState extends State<NadaKtvHome> {
                 minHeight: 5,
               ),
             ],
-            const SizedBox(height: 8),
+            const SizedBox(height: 6),
             Expanded(
               child: Container(
                 width: double.infinity,
@@ -951,7 +1024,7 @@ class _NadaKtvHomeState extends State<NadaKtvHome> {
                 FloatingActionButton(
                   heroTag: 'mix',
                   backgroundColor: _hasRecording ? const Color(0xFFFF6D00) : const Color(0xFF1E1E28),
-                  onPressed: (_hasRecording && !_isMixing) ? _mixKaraoke : null,
+                  onPressed: (_hasRecording && !_isMixing) ? _showMixDialog : null,
                   child: _isMixing
                       ? const SizedBox(
                           width: 22,
