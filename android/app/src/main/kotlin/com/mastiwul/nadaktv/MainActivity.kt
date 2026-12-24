@@ -2,6 +2,7 @@ package com.mastiwul.nadaktv
 
 import android.Manifest
 import android.app.Activity
+import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -25,6 +26,7 @@ import android.media.audiofx.NoiseSuppressor
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
+import android.provider.MediaStore
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 import com.yausername.ffmpeg.FFmpeg
@@ -121,6 +123,77 @@ class MainActivity : FlutterActivity() {
             val fallback = File(getExternalFilesDir(Environment.DIRECTORY_MUSIC) ?: filesDir, "NadaKTV/Recordings")
             if (!fallback.exists()) fallback.mkdirs()
             fallback
+        }
+    }
+
+    private fun saveFileToPublicMusic(srcFile: File, subFolder: String): Pair<Uri, String> {
+        val fileName = srcFile.name
+        val mimeType = when {
+            fileName.endsWith(".mp3", ignoreCase = true) -> "audio/mpeg"
+            fileName.endsWith(".m4a", ignoreCase = true) -> "audio/mp4"
+            fileName.endsWith(".wav", ignoreCase = true) -> "audio/wav"
+            else -> "audio/mpeg"
+        }
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            var insertedUri: Uri? = null
+            try {
+                val values = ContentValues().apply {
+                    put(MediaStore.Audio.Media.DISPLAY_NAME, fileName)
+                    put(MediaStore.Audio.Media.MIME_TYPE, mimeType)
+                    put(MediaStore.Audio.Media.RELATIVE_PATH, "${Environment.DIRECTORY_MUSIC}/NadaKTV/$subFolder")
+                    put(MediaStore.Audio.Media.IS_PENDING, 1)
+                }
+                insertedUri = contentResolver.insert(MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, values)
+                if (insertedUri != null) {
+                    contentResolver.openOutputStream(insertedUri)?.use { outStream ->
+                        FileInputStream(srcFile).use { inStream ->
+                            inStream.copyTo(outStream)
+                        }
+                    } ?: throw Exception("Output stream null")
+
+                    val doneValues = ContentValues().apply {
+                        put(MediaStore.Audio.Media.IS_PENDING, 0)
+                    }
+                    contentResolver.update(insertedUri, doneValues, null, null)
+
+                    var realPath = ""
+                    try {
+                        contentResolver.query(
+                            insertedUri,
+                            arrayOf(MediaStore.Audio.Media.DATA),
+                            null,
+                            null,
+                            null
+                        )?.use { cursor ->
+                            if (cursor.moveToFirst()) {
+                                val idx = cursor.getColumnIndex(MediaStore.Audio.Media.DATA)
+                                if (idx >= 0) realPath = cursor.getString(idx) ?: ""
+                            }
+                        }
+                    } catch (_: Exception) {}
+
+                    return Pair(insertedUri, if (realPath.isNotBlank()) realPath else insertedUri.toString())
+                }
+            } catch (_: Exception) {
+                if (insertedUri != null) {
+                    try { contentResolver.delete(insertedUri, null, null) } catch (_: Exception) {}
+                }
+            }
+        }
+
+        // Fallback pre-Android 10 atau folder privat aplikasi jika MediaStore gagal
+        val targetDir = if (subFolder == "Recordings") getRecordingsDir() else getInstrumentalDir()
+        val dest = File(targetDir, fileName)
+        return try {
+            srcFile.copyTo(dest, overwrite = true)
+            Pair(Uri.fromFile(dest), dest.absolutePath)
+        } catch (_: Exception) {
+            val fallbackDir = File(getExternalFilesDir(Environment.DIRECTORY_MUSIC) ?: filesDir, "NadaKTV/$subFolder")
+            if (!fallbackDir.exists()) fallbackDir.mkdirs()
+            val fallbackDest = File(fallbackDir, fileName)
+            srcFile.copyTo(fallbackDest, overwrite = true)
+            Pair(Uri.fromFile(fallbackDest), fallbackDest.absolutePath)
         }
     }
 
@@ -227,9 +300,20 @@ class MainActivity : FlutterActivity() {
 
                 "listSavedInstrumentals" -> {
                     try {
-                        val files = getInstrumentalDir().listFiles()
-                            ?.filter { it.isFile && (it.name.endsWith(".wav") || it.name.endsWith(".mp3") || it.name.endsWith(".m4a")) }
-                            ?.sortedByDescending { it.lastModified() } ?: emptyList()
+                        val dirs = listOf(
+                            getInstrumentalDir(),
+                            File(getExternalFilesDir(Environment.DIRECTORY_MUSIC) ?: filesDir, "NadaKTV/Instrumental")
+                        )
+                        val seen = HashSet<String>()
+                        val files = ArrayList<File>()
+                        for (d in dirs) {
+                            d.listFiles()
+                                ?.filter { it.isFile && (it.name.endsWith(".wav") || it.name.endsWith(".mp3") || it.name.endsWith(".m4a")) }
+                                ?.forEach { f ->
+                                    if (seen.add(f.absolutePath)) files.add(f)
+                                }
+                        }
+                        files.sortByDescending { it.lastModified() }
                         val list = ArrayList<HashMap<String, Any>>()
                         for (f in files) {
                             list.add(hashMapOf(
@@ -246,9 +330,20 @@ class MainActivity : FlutterActivity() {
 
                 "listSavedRecordings" -> {
                     try {
-                        val files = getRecordingsDir().listFiles()
-                            ?.filter { it.isFile && (it.name.endsWith(".wav") || it.name.endsWith(".mp3") || it.name.endsWith(".m4a")) }
-                            ?.sortedByDescending { it.lastModified() } ?: emptyList()
+                        val dirs = listOf(
+                            getRecordingsDir(),
+                            File(getExternalFilesDir(Environment.DIRECTORY_MUSIC) ?: filesDir, "NadaKTV/Recordings")
+                        )
+                        val seen = HashSet<String>()
+                        val files = ArrayList<File>()
+                        for (d in dirs) {
+                            d.listFiles()
+                                ?.filter { it.isFile && (it.name.endsWith(".wav") || it.name.endsWith(".mp3") || it.name.endsWith(".m4a")) }
+                                ?.forEach { f ->
+                                    if (seen.add(f.absolutePath)) files.add(f)
+                                }
+                        }
+                        files.sortByDescending { it.lastModified() }
                         val list = ArrayList<HashMap<String, Any>>()
                         for (f in files) {
                             list.add(hashMapOf(
@@ -351,12 +446,13 @@ class MainActivity : FlutterActivity() {
                     ytDownloadProgress = 0f
                     ytDownloadStatus = "Menyiapkan yt-dlp..."
                     thread(start = true) {
+                        val tempDir = File(cacheDir, "yt_dl_${System.currentTimeMillis()}")
                         try {
                             ensureYoutubeDlInit()
+                            tempDir.mkdirs()
+
                             val safeTitle = titleRaw.replace(Regex("[^a-zA-Z0-9_-]"), "_").take(32)
-                            val outDir = getInstrumentalDir()
-                            val outTemplate = File(outDir, "${datePrefix()}_${safeTitle}.%(ext)s").absolutePath
-                            val startedAt = System.currentTimeMillis()
+                            val outTemplate = File(tempDir, "${datePrefix()}_${safeTitle}.%(ext)s").absolutePath
 
                             val strategies: List<Pair<String, String?>> = listOf(
                                 "android_vr" to "youtube:player_client=android_vr",
@@ -370,6 +466,7 @@ class MainActivity : FlutterActivity() {
 
                             for ((label, extractorArg) in strategies) {
                                 try {
+                                    tempDir.listFiles()?.forEach { it.delete() }
                                     ytDownloadProgress = 0f
                                     ytDownloadStatus = "Mencoba jalur $label..."
                                     val request = YoutubeDLRequest("https://youtu.be/$videoId").apply {
@@ -402,34 +499,38 @@ class MainActivity : FlutterActivity() {
                                 throw lastError ?: Exception("Semua jalur download gagal")
                             }
 
-                            ytDownloadProgress = 100f
-                            ytDownloadStatus = "Selesai"
-
-                            val newest = outDir.listFiles()
+                            val tempFile = tempDir.listFiles()
                                 ?.filter {
-                                    it.isFile &&
-                                        (it.name.endsWith(".mp3") || it.name.endsWith(".m4a")) &&
-                                        it.lastModified() >= startedAt - 2000L
+                                    it.isFile && (it.name.endsWith(".mp3", ignoreCase = true) || it.name.endsWith(".m4a", ignoreCase = true))
                                 }
                                 ?.maxByOrNull { it.lastModified() }
 
-                            if (newest != null && newest.exists()) {
+                            if (tempFile != null && tempFile.exists()) {
+                                ytDownloadProgress = 99f
+                                ytDownloadStatus = "Menyimpan ke Music/NadaKTV..."
+
+                                val (savedUri, savedPath) = saveFileToPublicMusic(tempFile, "Instrumental")
+
                                 stopMusicThread = true
                                 isMusicPlaying = false
-                                selectedAudioUri = Uri.fromFile(newest)
-                                selectedSongTitle = newest.nameWithoutExtension
+                                selectedAudioUri = savedUri
+                                selectedSongTitle = tempFile.nameWithoutExtension
                                 currentPositionMs = 0L
                                 seekTargetMs = -1L
 
                                 val mmr = MediaMetadataRetriever()
-                                mmr.setDataSource(newest.absolutePath)
+                                mmr.setDataSource(this, savedUri)
                                 songDurationMs = (mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 1L).coerceAtLeast(1L)
                                 mmr.release()
 
+                                ytDownloadProgress = 100f
+                                ytDownloadStatus = "Selesai"
+
+                                val displayName = tempFile.name
                                 runOnUiThread {
                                     result.success(mapOf(
-                                        "title" to newest.name,
-                                        "path" to newest.absolutePath,
+                                        "title" to displayName,
+                                        "path" to savedPath,
                                         "duration" to songDurationMs.toInt()
                                     ))
                                 }
@@ -442,6 +543,8 @@ class MainActivity : FlutterActivity() {
                             runOnUiThread {
                                 result.error("YT_DL_ERR", "${t.javaClass.simpleName}: ${t.message ?: "Gagal mengunduh audio YouTube"}", null)
                             }
+                        } finally {
+                            try { tempDir.deleteRecursively() } catch (_: Exception) {}
                         }
                     }
                 }
