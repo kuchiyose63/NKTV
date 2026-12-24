@@ -58,6 +58,7 @@ class MainActivity : FlutterActivity() {
     private var pendingResult: MethodChannel.Result? = null
 
     private var previewPlayer: MediaPlayer? = null
+    private var playingPreviewName: String = ""
     private var selectedAudioUri: Uri? = null
     private var selectedSongTitle: String = "Musik_Karaoke"
     private var songDurationMs: Long = 1L
@@ -77,24 +78,32 @@ class MainActivity : FlutterActivity() {
     private var echoCancelEnabled = false
     private var reverbEnabled = false
     private var liveMonitorEnabled = false
-    private var micBoostGain = 2.2f
-    private var audioOutputMode = "auto" // auto | speaker | bluetooth
+    private var micBoostGain = 2.8f
+    private var audioOutputMode = "auto"
 
     private var activeAudioTrack: AudioTrack? = null
     private var activeMonitorTrack: AudioTrack? = null
 
     private fun getInstrumentalDir(): File {
-        val base = getExternalFilesDir(Environment.DIRECTORY_MUSIC) ?: filesDir
-        val dir = File(base, "NadaKTV/Instrumental")
+        val publicMusic = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MUSIC)
+        val dir = File(publicMusic, "NadaKTV/Instrumental")
         if (!dir.exists()) dir.mkdirs()
-        return dir
+        return if (dir.exists() && dir.canWrite()) dir else {
+            val fallback = File(getExternalFilesDir(Environment.DIRECTORY_MUSIC) ?: filesDir, "NadaKTV/Instrumental")
+            if (!fallback.exists()) fallback.mkdirs()
+            fallback
+        }
     }
 
     private fun getRecordingsDir(): File {
-        val base = getExternalFilesDir(Environment.DIRECTORY_MUSIC) ?: filesDir
-        val dir = File(base, "NadaKTV/Recordings")
+        val publicMusic = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MUSIC)
+        val dir = File(publicMusic, "NadaKTV/Recordings")
         if (!dir.exists()) dir.mkdirs()
-        return dir
+        return if (dir.exists() && dir.canWrite()) dir else {
+            val fallback = File(getExternalFilesDir(Environment.DIRECTORY_MUSIC) ?: filesDir, "NadaKTV/Recordings")
+            if (!fallback.exists()) fallback.mkdirs()
+            fallback
+        }
     }
 
     private fun datePrefix(): String {
@@ -131,10 +140,6 @@ class MainActivity : FlutterActivity() {
             "speaker" -> {
                 am.mode = AudioManager.MODE_IN_COMMUNICATION
                 am.isSpeakerphoneOn = true
-            }
-            "bluetooth" -> {
-                am.mode = AudioManager.MODE_NORMAL
-                am.isSpeakerphoneOn = false
             }
             else -> {
                 am.mode = AudioManager.MODE_NORMAL
@@ -320,10 +325,13 @@ class MainActivity : FlutterActivity() {
                         if (syncedLrc.isNotBlank()) {
                             isSynced = true
                             lines.addAll(parseLrcText(syncedLrc))
-                            val safeName = "${trackName}_${artistName}".replace(Regex("[^a-zA-Z0-9_-]"), "_")
-                            val lrcDir = File(getExternalFilesDir(null), "lyrics")
-                            if (!lrcDir.exists()) lrcDir.mkdirs()
-                            File(lrcDir, "$safeName.lrc").writeText(syncedLrc)
+                            val safeName = if (selectedSongTitle.isNotBlank() && selectedSongTitle != "Musik_Karaoke") {
+                                selectedSongTitle.replace(Regex("[^a-zA-Z0-9_-]"), "_")
+                            } else {
+                                "${trackName}_${artistName}".replace(Regex("[^a-zA-Z0-9_-]"), "_")
+                            }
+                            // Simpan .lrc satu folder dengan file lagu di Music/NadaKTV/Instrumental/
+                            File(getInstrumentalDir(), "$safeName.lrc").writeText(syncedLrc)
                         } else if (plainLrc.isNotBlank()) {
                             val rawLines = plainLrc.split("\n")
                             for (i in rawLines.indices) {
@@ -379,13 +387,16 @@ class MainActivity : FlutterActivity() {
                 }
 
                 "getMusicState" -> {
+                    val isPrev = previewPlayer?.isPlaying == true
                     result.success(
                         mapOf(
                             "isPlaying" to isMusicPlaying,
                             "position" to currentPositionMs.toInt(),
                             "duration" to songDurationMs.toInt().coerceAtLeast(1),
                             "micLevel" to currentMicLevel,
-                            "isRecording" to isRecording
+                            "isRecording" to isRecording,
+                            "isPreviewPlaying" to isPrev,
+                            "previewName" to (if (isPrev) playingPreviewName else "")
                         )
                     )
                 }
@@ -395,7 +406,7 @@ class MainActivity : FlutterActivity() {
                     echoCancelEnabled = call.argument<Boolean>("echoCancel") ?: false
                     reverbEnabled = call.argument<Boolean>("reverb") ?: false
                     liveMonitorEnabled = call.argument<Boolean>("liveMonitor") ?: false
-                    micBoostGain = (call.argument<Double>("micBoost") ?: 2.2).toFloat().coerceIn(1.0f, 4.0f)
+                    micBoostGain = (call.argument<Double>("micBoost") ?: 2.8).toFloat().coerceIn(1.0f, 4.0f)
                     result.success(true)
                 }
 
@@ -424,16 +435,27 @@ class MainActivity : FlutterActivity() {
 
                 "playFileByPath" -> {
                     val path = call.argument<String>("path") ?: ""
+                    val name = File(path).name
                     if (path.isEmpty() || !File(path).exists()) {
                         result.error("NOT_FOUND", "File tidak ditemukan", null)
                         return@setMethodCallHandler
                     }
-                    playStopMediaPath(path, result)
+                    playStopMediaPath(path, name, result)
+                }
+
+                "stopPreview" -> {
+                    try {
+                        previewPlayer?.stop()
+                        previewPlayer?.release()
+                    } catch (_: Exception) {}
+                    previewPlayer = null
+                    playingPreviewName = ""
+                    result.success(true)
                 }
 
                 "mixKaraoke" -> {
-                    val musicVol = (call.argument<Double>("musicVol") ?: 0.7).toFloat()
-                    val vocalVol = (call.argument<Double>("vocalVol") ?: 1.8).toFloat()
+                    val musicVol = (call.argument<Double>("musicVol") ?: 0.65).toFloat()
+                    val vocalVol = (call.argument<Double>("vocalVol") ?: 1.6).toFloat()
                     val vocalFilePath = recordedPath
                     val audioUri = selectedAudioUri
 
@@ -458,21 +480,24 @@ class MainActivity : FlutterActivity() {
         }
     }
 
-    private fun playStopMediaPath(path: String, result: MethodChannel.Result) {
+    private fun playStopMediaPath(path: String, name: String, result: MethodChannel.Result) {
         val pp = previewPlayer
-        if (pp != null && pp.isPlaying) {
+        if (pp != null && pp.isPlaying && playingPreviewName == name) {
             pp.stop()
             pp.release()
             previewPlayer = null
+            playingPreviewName = ""
             result.success(false)
         } else {
             previewPlayer?.release()
+            playingPreviewName = name
             previewPlayer = MediaPlayer().apply {
                 setDataSource(path)
                 prepare()
                 setOnCompletionListener {
                     previewPlayer?.release()
                     previewPlayer = null
+                    playingPreviewName = ""
                 }
                 start()
             }
@@ -654,8 +679,21 @@ class MainActivity : FlutterActivity() {
             var agc: AutomaticGainControl? = null
 
             try {
-                val source = if (audioOutputMode == "speaker") MediaRecorder.AudioSource.VOICE_COMMUNICATION else MediaRecorder.AudioSource.MIC
-                recorder = AudioRecord(source, sampleRate, channelConfig, audioFormat, bufferSize)
+                val source = if (audioOutputMode == "speaker") {
+                    MediaRecorder.AudioSource.VOICE_COMMUNICATION
+                } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                    MediaRecorder.AudioSource.UNPROCESSED
+                } else {
+                    MediaRecorder.AudioSource.MIC
+                }
+
+                recorder = try {
+                    AudioRecord(source, sampleRate, channelConfig, audioFormat, bufferSize).also {
+                        if (it.state != AudioRecord.STATE_INITIALIZED) throw IllegalStateException()
+                    }
+                } catch (_: Exception) {
+                    AudioRecord(MediaRecorder.AudioSource.MIC, sampleRate, channelConfig, audioFormat, bufferSize)
+                }
 
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && audioOutputMode == "speaker") {
                     findWiredOrUsbMic()?.let { recorder.preferredDevice = it }
@@ -708,6 +746,8 @@ class MainActivity : FlutterActivity() {
                 val delaySamples = (sampleRate * 0.085).toInt()
                 val echoBuffer = FloatArray(delaySamples)
                 var echoIndex = 0
+                var prevIn = 0f
+                var prevOut = 0f
                 var totalBytes = 0L
 
                 recorder.startRecording()
@@ -718,14 +758,27 @@ class MainActivity : FlutterActivity() {
                         var peak = 0
                         val boost = micBoostGain
                         for (i in 0 until read) {
-                            var sample = buffer[i].toFloat() * boost
+                            val raw = buffer[i].toFloat()
+                            // High-pass filter (~100Hz) untuk membersihkan dengungan angin/napas
+                            val hp = 0.985f * (prevOut + raw - prevIn)
+                            prevIn = raw
+                            prevOut = hp
+
+                            var sample = hp * boost
                             if (reverbEnabled) {
                                 val delayed = echoBuffer[echoIndex]
                                 sample += delayed * 0.22f
                                 echoBuffer[echoIndex] = sample
                                 echoIndex = (echoIndex + 1) % delaySamples
                             }
-                            val clamped = sample.coerceIn(-32767f, 32767f).toInt().toShort()
+                            // Soft limiter agar suara keras tidak pecah/clipping
+                            val limited = if (abs(sample) > 26000f) {
+                                val sign = if (sample >= 0f) 1f else -1f
+                                sign * (26000f + (abs(sample) - 26000f) * 0.25f)
+                            } else {
+                                sample
+                            }
+                            val clamped = limited.coerceIn(-32767f, 32767f).toInt().toShort()
                             buffer[i] = clamped
                             if (abs(clamped.toInt()) > peak) peak = abs(clamped.toInt())
                             byteBuffer[i * 2] = (clamped.toInt() and 0xFF).toByte()
@@ -742,8 +795,6 @@ class MainActivity : FlutterActivity() {
 
                 fos.close()
                 updateWavHeader(tempWav, totalBytes)
-
-                // Kompres WAV -> M4A (AAC 128 kbps)
                 encodePcmWavToM4a(tempWav, finalM4a, sampleRate, 1)
                 tempWav.delete()
             } catch (_: Exception) {
@@ -769,7 +820,6 @@ class MainActivity : FlutterActivity() {
         val tempMixWav = File(cacheDir, "temp_mix_${System.currentTimeMillis()}.wav")
         val finalM4a = File(getRecordingsDir(), "${datePrefix()}_Mix.m4a")
 
-        // Decode vocal (M4A/WAV) ke PCM temp
         val vocalPcmFile = File(cacheDir, "temp_v_pcm_${System.currentTimeMillis()}.pcm")
         decodeToMonoPcm(Uri.fromFile(vocalFile), vocalPcmFile)
 
@@ -835,9 +885,7 @@ class MainActivity : FlutterActivity() {
                     val musicSample: Float = if (channels >= 2) {
                         val l = buf.short.toFloat()
                         val r = buf.short.toFloat()
-                        for (c in 2 until channels) {
-                            if (buf.remaining() >= 2) buf.short
-                        }
+                        for (c in 2 until channels) if (buf.remaining() >= 2) buf.short
                         (l + r) * 0.5f
                     } else {
                         buf.short.toFloat()
@@ -1009,18 +1057,14 @@ class MainActivity : FlutterActivity() {
                 }
                 outIdx >= 0 -> {
                     val outBuf = encoder.getOutputBuffer(outIdx)!!
-                    if ((info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0) {
-                        info.size = 0
-                    }
+                    if ((info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0) info.size = 0
                     if (info.size > 0 && muxerStarted) {
                         outBuf.position(info.offset)
                         outBuf.limit(info.offset + info.size)
                         muxer.writeSampleData(trackIndex, outBuf, info)
                     }
                     encoder.releaseOutputBuffer(outIdx, false)
-                    if ((info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
-                        outputDone = true
-                    }
+                    if ((info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) outputDone = true
                 }
             }
         }
@@ -1045,7 +1089,7 @@ class MainActivity : FlutterActivity() {
             requestMethod = "GET"
             connectTimeout = 10000
             readTimeout = 10000
-            setRequestProperty("User-Agent", "NadaKTV/1.9.0 (Android)")
+            setRequestProperty("User-Agent", "NadaKTV/1.9.1 (Android)")
         }
         if (conn.responseCode != 200) throw Exception("Server lirik merespons kode ${conn.responseCode}")
         val body = BufferedReader(InputStreamReader(conn.inputStream)).use { it.readText() }
