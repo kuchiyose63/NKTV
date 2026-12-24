@@ -25,10 +25,7 @@ import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
 import org.json.JSONArray
-import org.json.JSONObject
-import java.io.BufferedInputStream
 import java.io.BufferedReader
-import java.io.DataOutputStream
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
@@ -38,8 +35,10 @@ import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
 import java.nio.ByteOrder
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import kotlin.concurrent.thread
-import kotlin.math.PI
 import kotlin.math.abs
 
 class MainActivity : FlutterActivity() {
@@ -60,7 +59,6 @@ class MainActivity : FlutterActivity() {
     @Volatile private var stopMusicThread = false
     @Volatile private var currentPositionMs: Long = 0L
     @Volatile private var seekTargetMs: Long = -1L
-    @Volatile private var vocalCutAmount: Float = 0.0f
     @Volatile private var musicGain: Float = 1.0f
 
     @Volatile private var isRecording = false
@@ -77,6 +75,17 @@ class MainActivity : FlutterActivity() {
         val dir = File(base, "NadaKTV/Instrumental")
         if (!dir.exists()) dir.mkdirs()
         return dir
+    }
+
+    private fun getRecordingsDir(): File {
+        val base = getExternalFilesDir(Environment.DIRECTORY_MUSIC) ?: filesDir
+        val dir = File(base, "NadaKTV/Recordings")
+        if (!dir.exists()) dir.mkdirs()
+        return dir
+    }
+
+    private fun datePrefix(): String {
+        return SimpleDateFormat("yyyy-MM-dd_HHmm", Locale.US).format(Date())
     }
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
@@ -110,20 +119,49 @@ class MainActivity : FlutterActivity() {
 
                 "listSavedInstrumentals" -> {
                     try {
-                        val dir = getInstrumentalDir()
-                        val files = dir.listFiles()?.filter { it.isFile && (it.name.endsWith(".wav") || it.name.endsWith(".mp3")) }
+                        val files = getInstrumentalDir().listFiles()
+                            ?.filter { it.isFile && (it.name.endsWith(".wav") || it.name.endsWith(".mp3")) }
                             ?.sortedByDescending { it.lastModified() } ?: emptyList()
-                        val list: ArrayList<HashMap<String, Any>> = ArrayList()
+                        val list = ArrayList<HashMap<String, Any>>()
                         for (f in files) {
-                            val item = HashMap<String, Any>()
-                            item["name"] = f.name
-                            item["path"] = f.absolutePath
-                            item["sizeKb"] = (f.length() / 1024L).toInt()
-                            list.add(item)
+                            list.add(hashMapOf(
+                                "name" to f.name,
+                                "path" to f.absolutePath,
+                                "sizeKb" to (f.length() / 1024L).toInt()
+                            ))
                         }
                         result.success(list)
                     } catch (e: Exception) {
-                        result.error("LIST_ERR", e.message ?: "Gagal membaca koleksi", null)
+                        result.error("LIST_ERR", e.message ?: "Gagal membaca koleksi instrumental", null)
+                    }
+                }
+
+                "listSavedRecordings" -> {
+                    try {
+                        val files = getRecordingsDir().listFiles()
+                            ?.filter { it.isFile && (it.name.endsWith(".wav") || it.name.endsWith(".mp3")) }
+                            ?.sortedByDescending { it.lastModified() } ?: emptyList()
+                        val list = ArrayList<HashMap<String, Any>>()
+                        for (f in files) {
+                            list.add(hashMapOf(
+                                "name" to f.name,
+                                "path" to f.absolutePath,
+                                "sizeKb" to (f.length() / 1024L).toInt()
+                            ))
+                        }
+                        result.success(list)
+                    } catch (e: Exception) {
+                        result.error("LIST_REC_ERR", e.message ?: "Gagal membaca koleksi rekaman", null)
+                    }
+                }
+
+                "deleteSavedFile" -> {
+                    val path = call.argument<String>("path") ?: ""
+                    val f = File(path)
+                    if (f.exists() && f.delete()) {
+                        result.success(true)
+                    } else {
+                        result.error("DEL_ERR", "Gagal menghapus file", null)
                     }
                 }
 
@@ -150,61 +188,6 @@ class MainActivity : FlutterActivity() {
                         result.success(mapOf("title" to f.name, "duration" to songDurationMs.toInt()))
                     } catch (e: Exception) {
                         result.error("LOAD_ERR", e.message ?: "Gagal memuat file", null)
-                    }
-                }
-
-                "aiSeparateVocal" -> {
-                    val mode = call.argument<String>("mode") ?: "python"
-                    val baseUrl = (call.argument<String>("baseUrl") ?: "").trim().trimEnd('/')
-                    val hfToken = (call.argument<String>("hfToken") ?: "").trim()
-                    val audioUri = selectedAudioUri
-
-                    if (audioUri == null) {
-                        result.error("NO_AUDIO", "Pilih file MP3 terlebih dahulu", null)
-                        return@setMethodCallHandler
-                    }
-                    if (baseUrl.isEmpty() || (!baseUrl.startsWith("http://") && !baseUrl.startsWith("https://"))) {
-                        result.error("INVALID_URL", "Masukkan URL server/Space yang valid (http/https)", null)
-                        return@setMethodCallHandler
-                    }
-
-                    thread(start = true) {
-                        try {
-                            val tempInput = copyUriToTempFile(audioUri)
-                            val safeName = selectedSongTitle.replace(Regex("[^a-zA-Z0-9_-]"), "_").take(40)
-                            val outFile = File(getInstrumentalDir(), "${safeName}_karaoke_${System.currentTimeMillis() % 10000}.wav")
-
-                            if (mode == "hf") {
-                                runHfGradioSeparation(baseUrl, hfToken, tempInput, outFile)
-                            } else {
-                                runPythonFastApiSeparation(baseUrl, tempInput, outFile)
-                            }
-                            tempInput.delete()
-
-                            stopMusicThread = true
-                            isMusicPlaying = false
-                            selectedAudioUri = Uri.fromFile(outFile)
-                            currentPositionMs = 0L
-                            seekTargetMs = -1L
-                            val mmr = MediaMetadataRetriever()
-                            mmr.setDataSource(outFile.absolutePath)
-                            songDurationMs = (mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 1L).coerceAtLeast(1L)
-                            mmr.release()
-
-                            runOnUiThread {
-                                result.success(
-                                    mapOf(
-                                        "title" to outFile.name,
-                                        "path" to outFile.absolutePath,
-                                        "duration" to songDurationMs.toInt()
-                                    )
-                                )
-                            }
-                        } catch (e: Exception) {
-                            runOnUiThread {
-                                result.error("AI_ERR", e.message ?: "Gagal memproses AI Vocal Remover", null)
-                            }
-                        }
                     }
                 }
 
@@ -249,18 +232,12 @@ class MainActivity : FlutterActivity() {
                             for (i in rawLines.indices) {
                                 val txt = rawLines[i].trim()
                                 if (txt.isNotEmpty()) {
-                                    val item = HashMap<String, Any>()
-                                    item["timeMs"] = i * 3000L
-                                    item["text"] = txt
-                                    lines.add(item)
+                                    lines.add(hashMapOf("timeMs" to i * 3000L, "text" to txt))
                                 }
                             }
                         }
 
-                        val resMap = HashMap<String, Any>()
-                        resMap["lines"] = lines
-                        resMap["isSynced"] = isSynced
-                        result.success(resMap)
+                        result.success(hashMapOf("lines" to lines, "isSynced" to isSynced))
                     } catch (e: Exception) {
                         result.error("APPLY_LRC_ERR", e.message ?: "Gagal memuat lirik terpilih", null)
                     }
@@ -277,7 +254,7 @@ class MainActivity : FlutterActivity() {
                         } else {
                             if (stopMusicThread || currentPositionMs >= songDurationMs) {
                                 if (currentPositionMs >= songDurationMs) currentPositionMs = 0L
-                                startVocalRemoverPlayer(uri)
+                                startCleanMusicPlayer(uri)
                             }
                             isMusicPlaying = true
                             result.success(true)
@@ -289,12 +266,6 @@ class MainActivity : FlutterActivity() {
                     val posMs = call.argument<Int>("positionMs") ?: 0
                     seekTargetMs = posMs.toLong()
                     currentPositionMs = posMs.toLong()
-                    result.success(true)
-                }
-
-                "setVocalRemover" -> {
-                    val cut = (call.argument<Double>("vocalCut") ?: 0.0).toFloat()
-                    vocalCutAmount = cut.coerceIn(0.0f, 1.0f)
                     result.success(true)
                 }
 
@@ -338,11 +309,7 @@ class MainActivity : FlutterActivity() {
                                 arrayOf(Manifest.permission.RECORD_AUDIO),
                                 REQ_MIC_PERM
                             )
-                            result.error(
-                                "PERM_REQUIRED",
-                                "Izinkan akses mikrofon terlebih dahulu, lalu tekan rekam lagi",
-                                null
-                            )
+                            result.error("PERM_REQUIRED", "Izinkan akses mikrofon terlebih dahulu", null)
                         } else {
                             startProMicRecording()
                             result.success(mapOf("recording" to true, "path" to (recordedPath ?: "")))
@@ -356,29 +323,20 @@ class MainActivity : FlutterActivity() {
                         result.error("NO_RECORD", "Belum ada hasil rekaman vokal", null)
                         return@setMethodCallHandler
                     }
-                    val pp = previewPlayer
-                    if (pp != null && pp.isPlaying) {
-                        pp.stop()
-                        pp.release()
-                        previewPlayer = null
-                        result.success(false)
-                    } else {
-                        previewPlayer?.release()
-                        previewPlayer = MediaPlayer().apply {
-                            setDataSource(path)
-                            prepare()
-                            setOnCompletionListener {
-                                previewPlayer?.release()
-                                previewPlayer = null
-                            }
-                            start()
-                        }
-                        result.success(true)
+                    playStopMediaPath(path, result)
+                }
+
+                "playFileByPath" -> {
+                    val path = call.argument<String>("path") ?: ""
+                    if (path.isEmpty() || !File(path).exists()) {
+                        result.error("NOT_FOUND", "File tidak ditemukan", null)
+                        return@setMethodCallHandler
                     }
+                    playStopMediaPath(path, result)
                 }
 
                 "mixKaraoke" -> {
-                    val musicVol = (call.argument<Double>("musicVol") ?: 0.7).toFloat()
+                    val musicVol = (call.argument<Double>("musicVol") ?: 0.8).toFloat()
                     val vocalVol = (call.argument<Double>("vocalVol") ?: 1.0).toFloat()
                     val vocalFilePath = recordedPath
                     val audioUri = selectedAudioUri
@@ -404,157 +362,29 @@ class MainActivity : FlutterActivity() {
         }
     }
 
-    private fun copyUriToTempFile(uri: Uri): File {
-        val temp = File(cacheDir, "ai_input_${System.currentTimeMillis()}.mp3")
-        contentResolver.openInputStream(uri)?.use { input ->
-            FileOutputStream(temp).use { output ->
-                input.copyTo(output)
+    private fun playStopMediaPath(path: String, result: MethodChannel.Result) {
+        val pp = previewPlayer
+        if (pp != null && pp.isPlaying) {
+            pp.stop()
+            pp.release()
+            previewPlayer = null
+            result.success(false)
+        } else {
+            previewPlayer?.release()
+            previewPlayer = MediaPlayer().apply {
+                setDataSource(path)
+                prepare()
+                setOnCompletionListener {
+                    previewPlayer?.release()
+                    previewPlayer = null
+                }
+                start()
             }
-        } ?: throw Exception("Gagal membaca file audio lokal")
-        return temp
+            result.success(true)
+        }
     }
 
-    private fun runPythonFastApiSeparation(baseUrl: String, inputFile: File, outFile: File) {
-        val endpoint = if (baseUrl.endsWith("/separate")) baseUrl else "$baseUrl/separate"
-        val boundary = "----NadaKTVBoundary${System.currentTimeMillis()}"
-        val conn = (URL(endpoint).openConnection() as HttpURLConnection).apply {
-            requestMethod = "POST"
-            doOutput = true
-            connectTimeout = 20000
-            readTimeout = 300000
-            setRequestProperty("Content-Type", "multipart/form-data; boundary=$boundary")
-        }
-
-        DataOutputStream(conn.outputStream).use { dos ->
-            dos.writeBytes("--$boundary\r\n")
-            dos.writeBytes("Content-Disposition: form-data; name=\"file\"; filename=\"${inputFile.name}\"\r\n")
-            dos.writeBytes("Content-Type: audio/mpeg\r\n\r\n")
-            FileInputStream(inputFile).use { fis ->
-                val buf = ByteArray(8192)
-                var read: Int
-                while (fis.read(buf).also { read = it } != -1) {
-                    dos.write(buf, 0, read)
-                }
-            }
-            dos.writeBytes("\r\n--$boundary--\r\n")
-            dos.flush()
-        }
-
-        val code = conn.responseCode
-        if (code != 200) {
-            throw Exception("Server Python merespons kode $code")
-        }
-        BufferedInputStream(conn.inputStream).use { input ->
-            FileOutputStream(outFile).use { output ->
-                input.copyTo(output)
-            }
-        }
-        conn.disconnect()
-    }
-
-    private fun runHfGradioSeparation(baseUrl: String, hfToken: String, inputFile: File, outFile: File) {
-        val boundary = "----NadaKTVHF${System.currentTimeMillis()}"
-        val uploadConn = (URL("$baseUrl/gradio_api/upload").openConnection() as HttpURLConnection).apply {
-            requestMethod = "POST"
-            doOutput = true
-            connectTimeout = 20000
-            readTimeout = 120000
-            setRequestProperty("Content-Type", "multipart/form-data; boundary=$boundary")
-            if (hfToken.isNotEmpty()) setRequestProperty("Authorization", "Bearer $hfToken")
-        }
-
-        DataOutputStream(uploadConn.outputStream).use { dos ->
-            dos.writeBytes("--$boundary\r\n")
-            dos.writeBytes("Content-Disposition: form-data; name=\"files\"; filename=\"${inputFile.name}\"\r\n")
-            dos.writeBytes("Content-Type: audio/mpeg\r\n\r\n")
-            FileInputStream(inputFile).use { fis ->
-                val buf = ByteArray(8192)
-                var read: Int
-                while (fis.read(buf).also { read = it } != -1) {
-                    dos.write(buf, 0, read)
-                }
-            }
-            dos.writeBytes("\r\n--$boundary--\r\n")
-            dos.flush()
-        }
-
-        if (uploadConn.responseCode !in 200..299) {
-            throw Exception("Gagal upload ke HF Space (HTTP ${uploadConn.responseCode})")
-        }
-        val uploadResp = BufferedReader(InputStreamReader(uploadConn.inputStream)).use { it.readText() }
-        uploadConn.disconnect()
-        val uploadedPath = JSONArray(uploadResp).getString(0)
-
-        val callConn = (URL("$baseUrl/gradio_api/call/predict").openConnection() as HttpURLConnection).apply {
-            requestMethod = "POST"
-            doOutput = true
-            connectTimeout = 20000
-            readTimeout = 60000
-            setRequestProperty("Content-Type", "application/json")
-            if (hfToken.isNotEmpty()) setRequestProperty("Authorization", "Bearer $hfToken")
-        }
-        val payload = JSONObject().apply {
-            put("data", JSONArray().put(JSONObject().put("path", uploadedPath)))
-        }
-        callConn.outputStream.use { it.write(payload.toString().toByteArray()) }
-
-        if (callConn.responseCode !in 200..299) {
-            throw Exception("Gagal memulai antrean HF Gradio (HTTP ${callConn.responseCode})")
-        }
-        val callResp = BufferedReader(InputStreamReader(callConn.inputStream)).use { it.readText() }
-        callConn.disconnect()
-        val eventId = JSONObject(callResp).getString("event_id")
-
-        val sseConn = (URL("$baseUrl/gradio_api/call/predict/$eventId").openConnection() as HttpURLConnection).apply {
-            requestMethod = "GET"
-            connectTimeout = 20000
-            readTimeout = 300000
-            if (hfToken.isNotEmpty()) setRequestProperty("Authorization", "Bearer $hfToken")
-        }
-        if (sseConn.responseCode !in 200..299) {
-            throw Exception("Antrean HF gagal (HTTP ${sseConn.responseCode})")
-        }
-
-        var resultUrl: String? = null
-        BufferedReader(InputStreamReader(sseConn.inputStream)).use { reader ->
-            var line: String?
-            while (reader.readLine().also { line = it } != null) {
-                val l = line!!.trim()
-                if (l.startsWith("data:")) {
-                    val dataStr = l.removePrefix("data:").trim()
-                    if (dataStr.startsWith("[")) {
-                        val arr = JSONArray(dataStr)
-                        if (arr.length() > 0) {
-                            val first = arr.getJSONObject(0)
-                            if (first.has("url")) {
-                                resultUrl = first.getString("url")
-                            } else if (first.has("path")) {
-                                resultUrl = "$baseUrl/gradio_api/file=${first.getString("path")}"
-                            }
-                            break
-                        }
-                    }
-                }
-            }
-        }
-        sseConn.disconnect()
-
-        val finalUrl = resultUrl ?: throw Exception("HF Space tidak mengembalikan URL file instrumental.")
-        val dlConn = (URL(finalUrl).openConnection() as HttpURLConnection).apply {
-            requestMethod = "GET"
-            connectTimeout = 20000
-            readTimeout = 120000
-            if (hfToken.isNotEmpty()) setRequestProperty("Authorization", "Bearer $hfToken")
-        }
-        BufferedInputStream(dlConn.inputStream).use { input ->
-            FileOutputStream(outFile).use { output ->
-                input.copyTo(output)
-            }
-        }
-        dlConn.disconnect()
-    }
-
-    private fun startVocalRemoverPlayer(audioUri: Uri) {
+    private fun startCleanMusicPlayer(audioUri: Uri) {
         stopMusicThread = false
         thread(start = true) {
             var extractor: MediaExtractor? = null
@@ -612,12 +442,6 @@ class MainActivity : FlutterActivity() {
                 var isEOS = false
                 var outShorts = ShortArray(4096)
 
-                val cutoffHz = 200.0
-                val dt = 1.0 / sampleRate.toDouble()
-                val rc = 1.0 / (2.0 * PI * cutoffHz)
-                val alpha = (dt / (rc + dt)).toFloat()
-                var bassState = 0f
-
                 while (!stopMusicThread) {
                     if (!isMusicPlaying) {
                         Thread.sleep(25)
@@ -630,7 +454,6 @@ class MainActivity : FlutterActivity() {
                         codec.flush()
                         isEOS = false
                         seekTargetMs = -1L
-                        bassState = 0f
                     }
 
                     if (!isEOS) {
@@ -654,7 +477,6 @@ class MainActivity : FlutterActivity() {
                         outBuf.order(ByteOrder.LITTLE_ENDIAN)
                         currentPositionMs = info.presentationTimeUs / 1000L
 
-                        val cut = vocalCutAmount
                         val gain = musicGain
                         var writeCount = 0
 
@@ -673,27 +495,11 @@ class MainActivity : FlutterActivity() {
                                 rRaw = m
                             }
 
-                            val outL: Float
-                            val outR: Float
-                            if (cut > 0.01f && channels >= 2) {
-                                val mid = (lRaw + rRaw) * 0.5f
-                                val side = (lRaw - rRaw) * 0.5f
-                                bassState += alpha * (mid - bassState)
-                                val midWithoutBass = mid - bassState
-                                val keptMid = bassState + midWithoutBass * (1.0f - cut)
-                                val boost = 1.0f + (cut * 0.45f)
-                                outL = (keptMid + side * boost) * gain
-                                outR = (keptMid - side * boost) * gain
-                            } else {
-                                outL = lRaw * gain
-                                outR = rRaw * gain
-                            }
-
                             if (writeCount + 2 > outShorts.size) {
                                 outShorts = outShorts.copyOf(outShorts.size * 2)
                             }
-                            outShorts[writeCount++] = outL.coerceIn(-32767f, 32767f).toInt().toShort()
-                            outShorts[writeCount++] = outR.coerceIn(-32767f, 32767f).toInt().toShort()
+                            outShorts[writeCount++] = (lRaw * gain).coerceIn(-32767f, 32767f).toInt().toShort()
+                            outShorts[writeCount++] = (rRaw * gain).coerceIn(-32767f, 32767f).toInt().toShort()
                         }
 
                         if (writeCount > 0) {
@@ -736,19 +542,15 @@ class MainActivity : FlutterActivity() {
             requestMethod = "GET"
             connectTimeout = 10000
             readTimeout = 10000
-            setRequestProperty("User-Agent", "NadaKTV/1.7.0 (Android)")
+            setRequestProperty("User-Agent", "NadaKTV/1.8.0 (Android)")
         }
 
-        val code = conn.responseCode
-        if (code != 200) {
-            throw Exception("Server lirik merespons kode $code")
-        }
-
+        if (conn.responseCode != 200) throw Exception("Server lirik merespons kode ${conn.responseCode}")
         val body = BufferedReader(InputStreamReader(conn.inputStream)).use { it.readText() }
         conn.disconnect()
 
         val jsonArr = JSONArray(body)
-        val results: ArrayList<HashMap<String, Any>> = ArrayList()
+        val results = ArrayList<HashMap<String, Any>>()
         val limit = jsonArr.length().coerceAtMost(12)
         for (i in 0 until limit) {
             val obj = jsonArr.getJSONObject(i)
@@ -756,24 +558,21 @@ class MainActivity : FlutterActivity() {
             val plain = if (!obj.isNull("plainLyrics")) obj.optString("plainLyrics", "") else ""
             if (synced.isBlank() && plain.isBlank()) continue
 
-            val item = HashMap<String, Any>()
-            item["trackName"] = obj.optString("trackName", title)
-            item["artistName"] = obj.optString("artistName", artist)
-            item["albumName"] = obj.optString("albumName", "")
-            item["duration"] = obj.optDouble("duration", 0.0).toInt()
-            item["hasSynced"] = synced.isNotBlank()
-            item["syncedLyrics"] = synced
-            item["plainLyrics"] = plain
-            results.add(item)
+            results.add(hashMapOf(
+                "trackName" to obj.optString("trackName", title),
+                "artistName" to obj.optString("artistName", artist),
+                "duration" to obj.optDouble("duration", 0.0).toInt(),
+                "hasSynced" to synced.isNotBlank(),
+                "syncedLyrics" to synced,
+                "plainLyrics" to plain
+            ))
         }
-        if (results.isEmpty()) {
-            throw Exception("Tidak ada lirik yang cocok ditemukan.")
-        }
+        if (results.isEmpty()) throw Exception("Tidak ada lirik yang cocok ditemukan.")
         return results
     }
 
     private fun parseLrcText(lrcContent: String): ArrayList<HashMap<String, Any>> {
-        val lines: ArrayList<HashMap<String, Any>> = ArrayList()
+        val lines = ArrayList<HashMap<String, Any>>()
         val regex = Regex("\\[(\\d{2}):(\\d{2})\\.(\\d{2,3})](.*)")
         lrcContent.lineSequence().forEach { line ->
             val match = regex.find(line)
@@ -785,10 +584,7 @@ class MainActivity : FlutterActivity() {
                 val timeMs = (min * 60 + sec) * 1000 + ms
                 val text = match.groupValues[4].trim()
                 if (text.isNotEmpty()) {
-                    val item = HashMap<String, Any>()
-                    item["timeMs"] = timeMs
-                    item["text"] = text
-                    lines.add(item)
+                    lines.add(hashMapOf("timeMs" to timeMs, "text" to text))
                 }
             }
         }
@@ -861,8 +657,7 @@ class MainActivity : FlutterActivity() {
                     val content = contentResolver.openInputStream(uri)?.use { stream ->
                         BufferedReader(InputStreamReader(stream)).readText()
                     } ?: ""
-                    val lines = parseLrcText(content)
-                    res.success(lines)
+                    res.success(parseLrcText(content))
                 } catch (e: Exception) {
                     res.error("LRC_ERR", "Gagal membaca LRC: ${e.message}", null)
                 }
@@ -877,7 +672,7 @@ class MainActivity : FlutterActivity() {
         val minBufSize = AudioRecord.getMinBufferSize(sampleRate, channelConfig, audioFormat)
         val bufferSize = (minBufSize * 2).coerceAtLeast(4096)
 
-        val outFile = File(getExternalFilesDir(null), "nadaktv_vocal_${System.currentTimeMillis()}.wav")
+        val outFile = File(getRecordingsDir(), "${datePrefix()}_Rekaman.wav")
         recordedPath = outFile.absolutePath
         mixedPath = null
         isRecording = true
@@ -971,8 +766,7 @@ class MainActivity : FlutterActivity() {
 
     private fun mixVocalWithMusic(audioUri: Uri, vocalWav: File, musicVol: Float, vocalVol: Float): String {
         val sampleRate = 44100
-        val outDir = getExternalFilesDir(Environment.DIRECTORY_MUSIC) ?: filesDir
-        val outFile = File(outDir, "NadaKTV_Mix_${System.currentTimeMillis()}.wav")
+        val outFile = File(getRecordingsDir(), "${datePrefix()}_Mix.wav")
 
         val extractor = MediaExtractor()
         extractor.setDataSource(this, audioUri, null)
