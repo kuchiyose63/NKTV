@@ -18,21 +18,21 @@ class LyricLine {
   const LyricLine(this.timeMs, this.text);
 }
 
-const String appVersionName = String.fromEnvironment('APP_VERSION', defaultValue: '1.8.0');
-const String appVersionCode = String.fromEnvironment('APP_CODE', defaultValue: '9');
+const String appVersionName = String.fromEnvironment('APP_VERSION', defaultValue: '1.8.1');
+const String appVersionCode = String.fromEnvironment('APP_CODE', defaultValue: '10');
 
 const List<VersionEntry> versionHistory = [
   VersionEntry(
+    '1.8.1',
+    'Menambahkan tombol Cari YT (YouTube Data API v3) tanpa menyimpan kredensial/API key di repository.',
+  ),
+  VersionEntry(
     '1.8.0',
-    'Penamaan otomatis berbasis tanggal (YYYY-MM-DD_HHmm), Koleksi 2 Tab (Instrumental & Rekaman), rekaman tersimpan rapi tanpa auto-play, hapus DSP V2, dan tetap mempertahankan Search LRC + Pick LRC manual.',
+    'Penamaan otomatis berbasis tanggal (YYYY-MM-DD_HHmm), Koleksi 2 Tab (Instrumental & Rekaman), rekaman tersimpan rapi tanpa auto-play, dan tetap mempertahankan Search LRC + Pick LRC manual.',
   ),
   VersionEntry(
     '1.7.0',
     'Tahap 8: In-App WebView Vocal Remover (vocalremover.org) dengan auto-download ke Koleksi Offline.',
-  ),
-  VersionEntry(
-    '1.6.0',
-    'Tahap 7: Dual-method AI Vocal Remover dan menu Koleksi Lagu Karaoke.',
   ),
   VersionEntry(
     '1.0.0',
@@ -71,6 +71,7 @@ class _NadaKtvHomeState extends State<NadaKtvHome> {
   static const MethodChannel _channel = MethodChannel('com.mastiwul.nadaktv/audio');
 
   String _songTitle = 'Belum ada lagu dipilih';
+  String _ytApiKey = '';
   bool _isPlaying = false;
   bool _isRecording = false;
   bool _hasRecording = false;
@@ -227,6 +228,124 @@ class _NadaKtvHomeState extends State<NadaKtvHome> {
     }
   }
 
+  Future<void> _showYouTubeSearchDialog() async {
+    final qCtrl = TextEditingController();
+    final keyCtrl = TextEditingController(text: _ytApiKey);
+
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        backgroundColor: const Color(0xFF1A0B2E),
+        title: const Text('Cari YouTube (API v3)', style: TextStyle(color: Colors.white)),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            TextField(
+              controller: qCtrl,
+              style: const TextStyle(color: Colors.white),
+              decoration: const InputDecoration(
+                labelText: 'Judul Lagu / Artis',
+                hintText: 'Contoh: Dewa 19 Kangen',
+                labelStyle: TextStyle(color: Color(0xFF00E5FF)),
+              ),
+            ),
+            const SizedBox(height: 10),
+            TextField(
+              controller: keyCtrl,
+              obscureText: true,
+              style: const TextStyle(color: Colors.white),
+              decoration: const InputDecoration(
+                labelText: 'YouTube Data API v3 Key',
+                hintText: 'Masukkan API key di aplikasi (tidak disimpan di repo)',
+                labelStyle: TextStyle(color: Colors.white70),
+              ),
+            ),
+          ],
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('Batal', style: TextStyle(color: Colors.white54)),
+          ),
+          FilledButton.icon(
+            onPressed: () => Navigator.pop(ctx, true),
+            icon: const Icon(Icons.search, size: 18),
+            label: const Text('Cari'),
+          ),
+        ],
+      ),
+    );
+
+    if (ok != true) return;
+    _ytApiKey = keyCtrl.text.trim();
+    final query = qCtrl.text.trim();
+    if (query.isEmpty || _ytApiKey.isEmpty) {
+      _showSnack('Judul & API Key YouTube wajib diisi');
+      return;
+    }
+
+    try {
+      final raw = await _channel.invokeMethod<List<dynamic>>('searchYouTube', {
+        'query': query,
+        'apiKey': _ytApiKey,
+      });
+      if (!mounted) return;
+      final results = raw ?? [];
+      if (results.isEmpty) {
+        _showSnack('Tidak ada video ditemukan');
+        return;
+      }
+
+      showModalBottomSheet(
+        context: context,
+        backgroundColor: const Color(0xFF1A0B2E),
+        isScrollControlled: true,
+        shape: const RoundedRectangleBorder(
+          borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
+        ),
+        builder: (ctx) => SizedBox(
+          height: MediaQuery.of(ctx).size.height * 0.65,
+          child: Column(
+            children: [
+              const Padding(
+                padding: EdgeInsets.all(14),
+                child: Text('Hasil YouTube', style: TextStyle(color: Colors.white, fontWeight: FontWeight.bold, fontSize: 16)),
+              ),
+              const Divider(height: 1, color: Colors.white12),
+              Expanded(
+                child: ListView.separated(
+                  itemCount: results.length,
+                  separatorBuilder: (_, __) => const Divider(height: 1, color: Colors.white10),
+                  itemBuilder: (_, i) {
+                    final item = Map<String, dynamic>.from(results[i] as Map);
+                    final title = item['title'] as String? ?? '-';
+                    final channel = item['channel'] as String? ?? '-';
+                    final videoId = item['videoId'] as String? ?? '';
+                    return ListTile(
+                      leading: const Icon(Icons.play_circle_fill, color: Colors.redAccent),
+                      title: Text(title, maxLines: 2, overflow: TextOverflow.ellipsis, style: const TextStyle(color: Colors.white, fontSize: 13)),
+                      subtitle: Text(channel, style: const TextStyle(color: Colors.white54, fontSize: 11)),
+                      trailing: TextButton(
+                        onPressed: () {
+                          Clipboard.setData(ClipboardData(text: 'https://youtu.be/$videoId'));
+                          Navigator.pop(ctx);
+                          _showSnack('Link disalin: https://youtu.be/$videoId');
+                        },
+                        child: const Text('Copy', style: TextStyle(color: Color(0xFF00E5FF))),
+                      ),
+                    );
+                  },
+                ),
+              ),
+            ],
+          ),
+        ),
+      );
+    } on PlatformException catch (e) {
+      _showSnack(e.message ?? 'Gagal mencari di YouTube');
+    }
+  }
+
   Future<void> _showSavedCollection({int initialTab = 0}) async {
     try {
       final rawInst = await _channel.invokeMethod<List<dynamic>>('listSavedInstrumentals');
@@ -282,12 +401,11 @@ class _NadaKtvHomeState extends State<NadaKtvHome> {
     }
   }
 
-    Widget _buildCollectionList(
+  Widget _buildCollectionList(
     BuildContext ctx,
     List items, {
     required bool isRecordingTab,
   }) {
-
     if (items.isEmpty) {
       return Center(
         child: Text(
@@ -301,7 +419,7 @@ class _NadaKtvHomeState extends State<NadaKtvHome> {
       itemCount: items.length,
       separatorBuilder: (_, __) => const Divider(height: 1, color: Colors.white10),
       itemBuilder: (_, i) {
-        final f = items[i];
+        final f = Map<String, dynamic>.from(items[i] as Map);
         final name = f['name'] as String? ?? '-';
         final path = f['path'] as String? ?? '';
         final kb = (f['sizeKb'] as num?)?.toInt() ?? 0;
@@ -704,6 +822,12 @@ class _NadaKtvHomeState extends State<NadaKtvHome> {
                   icon: const Icon(Icons.public, size: 16),
                   label: const Text('Web AI', style: TextStyle(fontSize: 12, fontWeight: FontWeight.bold)),
                 ),
+                FilledButton.icon(
+                  style: FilledButton.styleFrom(backgroundColor: Colors.redAccent, foregroundColor: Colors.white),
+                  onPressed: _showYouTubeSearchDialog,
+                  icon: const Icon(Icons.smart_display, size: 16),
+                  label: const Text('Cari YT', style: TextStyle(fontSize: 12, fontWeight: FontWeight.bold)),
+                ),
               ],
             ),
             const SizedBox(height: 6),
@@ -852,4 +976,3 @@ class _NadaKtvHomeState extends State<NadaKtvHome> {
     );
   }
 }
-
