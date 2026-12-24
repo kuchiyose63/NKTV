@@ -92,6 +92,11 @@ class MainActivity : FlutterActivity() {
         if (ytDlReady) return
         YoutubeDL.getInstance().init(this)
         FFmpeg.getInstance().init(this)
+        try {
+            YoutubeDL.getInstance().updateYoutubeDL(this)
+        } catch (_: Throwable) {
+            // Lanjut pakai binary bawaan jika gagal update
+        }
         ytDlReady = true
     }
 
@@ -319,6 +324,7 @@ class MainActivity : FlutterActivity() {
                             val outTemplate = File(outDir, "${datePrefix()}_${safeTitle}.%(ext)s").absolutePath
 
                             val request = YoutubeDLRequest("https://youtu.be/$videoId").apply {
+                                addOption("--extractor-args", "youtube:player_client=android,web")
                                 addOption("-x")
                                 addOption("--audio-format", "mp3")
                                 addOption("--audio-quality", "192K")
