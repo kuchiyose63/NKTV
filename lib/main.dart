@@ -282,12 +282,11 @@ class _NadaKtvHomeState extends State<NadaKtvHome> {
     }
   }
 
-    Widget _buildCollectionList(
+  Widget _buildCollectionList(
     BuildContext ctx,
     List> items, {
     required bool isRecordingTab,
   }) {
-
     if (items.isEmpty) {
       return Center(
         child: Text(
