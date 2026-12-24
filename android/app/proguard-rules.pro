@@ -1,3 +1,9 @@
 -keep class io.flutter.** { *; }
 -dontwarn io.flutter.embedding.**
 -keep class com.mastiwul.nadaktv.** { *; }
+-keep class com.yausername.youtubedl_android.** { *; }
+-keep class com.yausername.ffmpeg.** { *; }
+-keep class org.apache.commons.io.** { *; }
+-dontwarn com.yausername.**
+-dontwarn com.fasterxml.jackson.**
+-keep class com.fasterxml.jackson.** { *; }
