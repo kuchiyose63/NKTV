@@ -24,7 +24,7 @@ const String appVersionCode = String.fromEnvironment('APP_CODE', defaultValue: '
 const List<VersionEntry> versionHistory = [
   VersionEntry(
     '1.10.0',
-    'Integrasi youtubedl-android (yt-dlp + FFmpeg) untuk download MP3 langsung dari hasil Cari YT ke Music/NadaKTV/Instrumental tanpa kredensial di repo.',
+    'Integrasi youtubedl-android (yt-dlp + FFmpeg) dengan progress bar download, auto-save YouTube API Key permanen, dan download MP3 ke Music/NadaKTV/Instrumental.',
   ),
   VersionEntry(
     '1.9.1',
@@ -76,6 +76,11 @@ class _NadaKtvHomeState extends State<NadaKtvHome> {
   bool _isPreviewPlaying = false;
   String _previewName = '';
 
+  bool _isDownloadingYt = false;
+  double _ytProgress = 0.0;
+  String _ytStatus = '';
+  Timer? _dlProgressTimer;
+
   int _positionMs = 0;
   int _lyricOffsetMs = 0;
   int _durationMs = 1;
@@ -99,14 +104,25 @@ class _NadaKtvHomeState extends State<NadaKtvHome> {
   void initState() {
     super.initState();
     _syncMicOptions();
+    _loadSavedYtApiKey();
     _pollTimer = Timer.periodic(const Duration(milliseconds: 100), (_) => _pollState());
   }
 
   @override
   void dispose() {
     _pollTimer?.cancel();
+    _dlProgressTimer?.cancel();
     _scrollController.dispose();
     super.dispose();
+  }
+
+  Future<void> _loadSavedYtApiKey() async {
+    try {
+      final saved = await _channel.invokeMethod<String>('getYtApiKey');
+      if (saved != null && mounted) {
+        setState(() => _ytApiKey = saved);
+      }
+    } catch (_) {}
   }
 
   int get _effectivePosMs => (_positionMs + _lyricOffsetMs).clamp(0, 99999999);
@@ -211,7 +227,12 @@ class _NadaKtvHomeState extends State<NadaKtvHome> {
     HapticFeedback.lightImpact();
     try {
       await _channel.invokeMethod('stopPreview');
-      if (mounted) setState(() { _isPreviewPlaying = false; _previewName = ''; });
+      if (mounted) {
+        setState(() {
+          _isPreviewPlaying = false;
+          _previewName = '';
+        });
+      }
     } catch (_) {}
   }
 
@@ -268,10 +289,31 @@ class _NadaKtvHomeState extends State<NadaKtvHome> {
     }
   }
 
+  void _startDownloadProgressPolling() {
+    _dlProgressTimer?.cancel();
+    _dlProgressTimer = Timer.periodic(const Duration(milliseconds: 500), (_) async {
+      try {
+        final p = await _channel.invokeMapMethod<String, dynamic>('getDownloadProgress');
+        if (p == null || !mounted) return;
+        setState(() {
+          _ytProgress = ((p['progress'] as num?)?.toDouble() ?? 0.0) / 100.0;
+          _ytStatus = p['status'] as String? ?? '';
+        });
+      } catch (_) {}
+    });
+  }
+
+  void _stopDownloadProgressPolling() {
+    _dlProgressTimer?.cancel();
+    _dlProgressTimer = null;
+  }
+
   Future<void> _showYouTubeSearchDialog() async {
+    await _loadSavedYtApiKey();
     final qCtrl = TextEditingController();
     final keyCtrl = TextEditingController(text: _ytApiKey);
 
+    if (!mounted) return;
     final ok = await showDialog<bool>(
       context: context,
       builder: (ctx) => AlertDialog(
@@ -294,10 +336,21 @@ class _NadaKtvHomeState extends State<NadaKtvHome> {
               controller: keyCtrl,
               obscureText: true,
               style: const TextStyle(color: Colors.white),
-              decoration: const InputDecoration(
+              decoration: InputDecoration(
                 labelText: 'YouTube Data API v3 Key',
-                hintText: 'Tempel API key (tidak disimpan di repo)',
-                labelStyle: TextStyle(color: Colors.white70),
+                hintText: 'Tersimpan otomatis di HP',
+                labelStyle: const TextStyle(color: Colors.white70),
+                suffixIcon: keyCtrl.text.isNotEmpty
+                    ? IconButton(
+                        tooltip: 'Hapus API Key tersimpan',
+                        icon: const Icon(Icons.clear, color: Colors.white54, size: 18),
+                        onPressed: () async {
+                          keyCtrl.clear();
+                          await _channel.invokeMethod('saveYtApiKey', {'apiKey': ''});
+                          if (mounted) setState(() => _ytApiKey = '');
+                        },
+                      )
+                    : null,
               ),
             ),
           ],
@@ -319,8 +372,16 @@ class _NadaKtvHomeState extends State<NadaKtvHome> {
     if (ok != true) return;
     _ytApiKey = keyCtrl.text.trim();
     final query = qCtrl.text.trim();
-    if (query.isEmpty || _ytApiKey.isEmpty) {
-      _showSnack('Judul & API Key YouTube wajib diisi');
+
+    if (_ytApiKey.isEmpty) {
+      await _channel.invokeMethod('saveYtApiKey', {'apiKey': ''});
+      _showSnack('API Key YouTube wajib diisi');
+      return;
+    }
+    await _channel.invokeMethod('saveYtApiKey', {'apiKey': _ytApiKey});
+
+    if (query.isEmpty) {
+      _showSnack('Judul lagu wajib diisi');
       return;
     }
 
@@ -379,27 +440,43 @@ class _NadaKtvHomeState extends State<NadaKtvHome> {
                           IconButton(
                             tooltip: 'Download MP3 (yt-dlp)',
                             icon: const Icon(Icons.download_rounded, color: Color(0xFF00E5FF), size: 22),
-                            onPressed: () async {
-                              Navigator.pop(ctx);
-                              _showSnack('Mengunduh audio via yt-dlp... mohon tunggu');
-                              try {
-                                final dl = await _channel.invokeMapMethod<String, dynamic>('downloadYouTubeAudio', {
-                                  'videoId': videoId,
-                                  'title': title,
-                                });
-                                if (dl != null && mounted) {
-                                  setState(() {
-                                    _songTitle = dl['title'] as String? ?? title;
-                                    _durationMs = ((dl['duration'] as num?)?.toInt() ?? 1).clamp(1, 99999999);
-                                    _positionMs = 0;
-                                    _isPlaying = false;
-                                  });
-                                  _showSnack('Tersimpan di Music/NadaKTV/Instrumental: $_songTitle');
-                                }
-                              } on PlatformException catch (e) {
-                                _showSnack(e.message ?? 'Gagal download via yt-dlp');
-                              }
-                            },
+                            onPressed: _isDownloadingYt
+                                ? null
+                                : () async {
+                                    Navigator.pop(ctx);
+                                    setState(() {
+                                      _isDownloadingYt = true;
+                                      _ytProgress = 0.0;
+                                      _ytStatus = 'Menyiapkan yt-dlp...';
+                                    });
+                                    _startDownloadProgressPolling();
+                                    try {
+                                      final dl = await _channel.invokeMapMethod<String, dynamic>('downloadYouTubeAudio', {
+                                        'videoId': videoId,
+                                        'title': title,
+                                      });
+                                      if (dl != null && mounted) {
+                                        setState(() {
+                                          _songTitle = dl['title'] as String? ?? title;
+                                          _durationMs = ((dl['duration'] as num?)?.toInt() ?? 1).clamp(1, 99999999);
+                                          _positionMs = 0;
+                                          _isPlaying = false;
+                                        });
+                                        _showSnack('Tersimpan di Music/NadaKTV/Instrumental: $_songTitle');
+                                      }
+                                    } on PlatformException catch (e) {
+                                      _showSnack(e.message ?? 'Gagal download via yt-dlp');
+                                    } finally {
+                                      _stopDownloadProgressPolling();
+                                      if (mounted) {
+                                        setState(() {
+                                          _isDownloadingYt = false;
+                                          _ytProgress = 0.0;
+                                          _ytStatus = '';
+                                        });
+                                      }
+                                    }
+                                  },
                           ),
                         ],
                       ),
@@ -952,6 +1029,32 @@ class _NadaKtvHomeState extends State<NadaKtvHome> {
                 ),
               ],
             ),
+            if (_isDownloadingYt)
+              Container(
+                margin: const EdgeInsets.only(top: 8),
+                padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                decoration: BoxDecoration(
+                  color: const Color(0xFF00E5FF).withValues(alpha: 0.12),
+                  borderRadius: BorderRadius.circular(12),
+                  border: Border.all(color: const Color(0xFF00E5FF).withValues(alpha: 0.35)),
+                ),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      _ytStatus.isNotEmpty ? _ytStatus : 'Mengunduh audio YouTube...',
+                      style: const TextStyle(color: Color(0xFF00E5FF), fontSize: 11, fontWeight: FontWeight.w600),
+                    ),
+                    const SizedBox(height: 5),
+                    LinearProgressIndicator(
+                      value: _ytProgress > 0 ? _ytProgress.clamp(0.0, 1.0) : null,
+                      color: const Color(0xFF00E5FF),
+                      backgroundColor: Colors.white12,
+                      minHeight: 5,
+                    ),
+                  ],
+                ),
+              ),
             const SizedBox(height: 4),
             Row(
               children: [
