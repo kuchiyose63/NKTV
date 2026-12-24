@@ -18,10 +18,14 @@ class LyricLine {
   const LyricLine(this.timeMs, this.text);
 }
 
-const String appVersionName = String.fromEnvironment('APP_VERSION', defaultValue: '1.9.1');
-const String appVersionCode = String.fromEnvironment('APP_CODE', defaultValue: '12');
+const String appVersionName = String.fromEnvironment('APP_VERSION', defaultValue: '1.10.0');
+const String appVersionCode = String.fromEnvironment('APP_CODE', defaultValue: '13');
 
 const List<VersionEntry> versionHistory = [
+  VersionEntry(
+    '1.10.0',
+    'Integrasi youtubedl-android (yt-dlp + FFmpeg) untuk download MP3 langsung dari hasil Cari YT ke Music/NadaKTV/Instrumental tanpa kredensial di repo.',
+  ),
   VersionEntry(
     '1.9.1',
     'Folder publik Music/NadaKTV/, SnackBar otomatis hilang 3 detik, banner Stop Rekaman di layar utama, Mic UNPROCESSED + High-Pass Filter + Soft Limiter, Lirik Highlight Wipe (ShaderMask), & Sync Offset ±0.5s.',
@@ -29,10 +33,6 @@ const List<VersionEntry> versionHistory = [
   VersionEntry(
     '1.9.0',
     'Kompresi rekaman & mix ke M4A/AAC, Mic Boost, Live Mic Monitor ala Smule, dan pilihan Audio Output (Otomatis / Speaker HP / Bluetooth).',
-  ),
-  VersionEntry(
-    '1.8.1',
-    'Menambahkan tombol Cari YT (YouTube Data API v3) tanpa menyimpan kredensial di repository.',
   ),
 ];
 
@@ -365,13 +365,43 @@ class _NadaKtvHomeState extends State<NadaKtvHome> {
                       leading: const Icon(Icons.play_circle_fill, color: Colors.redAccent),
                       title: Text(title, maxLines: 2, overflow: TextOverflow.ellipsis, style: const TextStyle(color: Colors.white, fontSize: 13)),
                       subtitle: Text(channel, style: const TextStyle(color: Colors.white54, fontSize: 11)),
-                      trailing: TextButton(
-                        onPressed: () {
-                          Clipboard.setData(ClipboardData(text: 'https://youtu.be/$videoId'));
-                          Navigator.pop(ctx);
-                          _showSnack('Link disalin: https://youtu.be/$videoId');
-                        },
-                        child: const Text('Copy', style: TextStyle(color: Color(0xFF00E5FF))),
+                      trailing: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          IconButton(
+                            tooltip: 'Copy Link',
+                            icon: const Icon(Icons.copy, color: Colors.white70, size: 20),
+                            onPressed: () {
+                              Clipboard.setData(ClipboardData(text: 'https://youtu.be/$videoId'));
+                              _showSnack('Link disalin: https://youtu.be/$videoId');
+                            },
+                          ),
+                          IconButton(
+                            tooltip: 'Download MP3 (yt-dlp)',
+                            icon: const Icon(Icons.download_rounded, color: Color(0xFF00E5FF), size: 22),
+                            onPressed: () async {
+                              Navigator.pop(ctx);
+                              _showSnack('Mengunduh audio via yt-dlp... mohon tunggu');
+                              try {
+                                final dl = await _channel.invokeMapMethod<String, dynamic>('downloadYouTubeAudio', {
+                                  'videoId': videoId,
+                                  'title': title,
+                                });
+                                if (dl != null && mounted) {
+                                  setState(() {
+                                    _songTitle = dl['title'] as String? ?? title;
+                                    _durationMs = ((dl['duration'] as num?)?.toInt() ?? 1).clamp(1, 99999999);
+                                    _positionMs = 0;
+                                    _isPlaying = false;
+                                  });
+                                  _showSnack('Tersimpan di Music/NadaKTV/Instrumental: $_songTitle');
+                                }
+                              } on PlatformException catch (e) {
+                                _showSnack(e.message ?? 'Gagal download via yt-dlp');
+                              }
+                            },
+                          ),
+                        ],
                       ),
                     );
                   },
