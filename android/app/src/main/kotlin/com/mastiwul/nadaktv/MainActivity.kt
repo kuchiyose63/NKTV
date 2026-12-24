@@ -2,22 +2,28 @@ package com.mastiwul.nadaktv
 
 import android.Manifest
 import android.app.Activity
+import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.media.AudioAttributes
+import android.media.AudioDeviceInfo
 import android.media.AudioFormat
+import android.media.AudioManager
 import android.media.AudioRecord
 import android.media.AudioTrack
 import android.media.MediaCodec
+import android.media.MediaCodecInfo
 import android.media.MediaExtractor
 import android.media.MediaFormat
 import android.media.MediaMetadataRetriever
+import android.media.MediaMuxer
 import android.media.MediaPlayer
 import android.media.MediaRecorder
 import android.media.audiofx.AcousticEchoCanceler
 import android.media.audiofx.AutomaticGainControl
 import android.media.audiofx.NoiseSuppressor
 import android.net.Uri
+import android.os.Build
 import android.os.Environment
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
@@ -67,9 +73,15 @@ class MainActivity : FlutterActivity() {
     private var mixedPath: String? = null
     @Volatile private var currentMicLevel: Double = 0.0
 
-    private var noiseCutEnabled = true
-    private var echoCancelEnabled = true
+    private var noiseCutEnabled = false
+    private var echoCancelEnabled = false
     private var reverbEnabled = false
+    private var liveMonitorEnabled = false
+    private var micBoostGain = 2.2f
+    private var audioOutputMode = "auto" // auto | speaker | bluetooth
+
+    private var activeAudioTrack: AudioTrack? = null
+    private var activeMonitorTrack: AudioTrack? = null
 
     private fun getInstrumentalDir(): File {
         val base = getExternalFilesDir(Environment.DIRECTORY_MUSIC) ?: filesDir
@@ -87,6 +99,53 @@ class MainActivity : FlutterActivity() {
 
     private fun datePrefix(): String {
         return SimpleDateFormat("yyyy-MM-dd_HHmm", Locale.US).format(Date())
+    }
+
+    private fun findOutputDevice(mode: String): AudioDeviceInfo? {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return null
+        val am = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+        val outputs = am.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
+        return when (mode) {
+            "speaker" -> outputs.firstOrNull { it.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER }
+            "bluetooth" -> outputs.firstOrNull {
+                it.type == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP ||
+                    it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO
+            }
+            else -> null
+        }
+    }
+
+    private fun findWiredOrUsbMic(): AudioDeviceInfo? {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return null
+        val am = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+        val inputs = am.getDevices(AudioManager.GET_DEVICES_INPUTS)
+        return inputs.firstOrNull {
+            it.type == AudioDeviceInfo.TYPE_WIRED_HEADSET ||
+                it.type == AudioDeviceInfo.TYPE_USB_HEADSET
+        }
+    }
+
+    private fun applyOutputRouting() {
+        val am = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+        when (audioOutputMode) {
+            "speaker" -> {
+                am.mode = AudioManager.MODE_IN_COMMUNICATION
+                am.isSpeakerphoneOn = true
+            }
+            "bluetooth" -> {
+                am.mode = AudioManager.MODE_NORMAL
+                am.isSpeakerphoneOn = false
+            }
+            else -> {
+                am.mode = AudioManager.MODE_NORMAL
+                am.isSpeakerphoneOn = false
+            }
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            val dev = findOutputDevice(audioOutputMode)
+            activeAudioTrack?.preferredDevice = dev
+            activeMonitorTrack?.preferredDevice = dev
+        }
     }
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
@@ -121,7 +180,7 @@ class MainActivity : FlutterActivity() {
                 "listSavedInstrumentals" -> {
                     try {
                         val files = getInstrumentalDir().listFiles()
-                            ?.filter { it.isFile && (it.name.endsWith(".wav") || it.name.endsWith(".mp3")) }
+                            ?.filter { it.isFile && (it.name.endsWith(".wav") || it.name.endsWith(".mp3") || it.name.endsWith(".m4a")) }
                             ?.sortedByDescending { it.lastModified() } ?: emptyList()
                         val list = ArrayList<HashMap<String, Any>>()
                         for (f in files) {
@@ -140,7 +199,7 @@ class MainActivity : FlutterActivity() {
                 "listSavedRecordings" -> {
                     try {
                         val files = getRecordingsDir().listFiles()
-                            ?.filter { it.isFile && (it.name.endsWith(".wav") || it.name.endsWith(".mp3")) }
+                            ?.filter { it.isFile && (it.name.endsWith(".wav") || it.name.endsWith(".mp3") || it.name.endsWith(".m4a")) }
                             ?.sortedByDescending { it.lastModified() } ?: emptyList()
                         val list = ArrayList<HashMap<String, Any>>()
                         for (f in files) {
@@ -159,11 +218,8 @@ class MainActivity : FlutterActivity() {
                 "deleteSavedFile" -> {
                     val path = call.argument<String>("path") ?: ""
                     val f = File(path)
-                    if (f.exists() && f.delete()) {
-                        result.success(true)
-                    } else {
-                        result.error("DEL_ERR", "Gagal menghapus file", null)
-                    }
+                    if (f.exists() && f.delete()) result.success(true)
+                    else result.error("DEL_ERR", "Gagal menghapus file", null)
                 }
 
                 "loadAudioFile" -> {
@@ -258,7 +314,7 @@ class MainActivity : FlutterActivity() {
                     val artistName = call.argument<String>("artistName") ?: "Artist"
 
                     try {
-                        val lines: ArrayList<HashMap<String, Any>> = ArrayList()
+                        val lines = ArrayList<HashMap<String, Any>>()
                         var isSynced = false
 
                         if (syncedLrc.isNotBlank()) {
@@ -316,6 +372,12 @@ class MainActivity : FlutterActivity() {
                     result.success(true)
                 }
 
+                "setAudioOutputMode" -> {
+                    audioOutputMode = call.argument<String>("mode") ?: "auto"
+                    applyOutputRouting()
+                    result.success(true)
+                }
+
                 "getMusicState" -> {
                     result.success(
                         mapOf(
@@ -329,9 +391,11 @@ class MainActivity : FlutterActivity() {
                 }
 
                 "setMicOptions" -> {
-                    noiseCutEnabled = call.argument<Boolean>("noiseCut") ?: true
-                    echoCancelEnabled = call.argument<Boolean>("echoCancel") ?: true
+                    noiseCutEnabled = call.argument<Boolean>("noiseCut") ?: false
+                    echoCancelEnabled = call.argument<Boolean>("echoCancel") ?: false
                     reverbEnabled = call.argument<Boolean>("reverb") ?: false
+                    liveMonitorEnabled = call.argument<Boolean>("liveMonitor") ?: false
+                    micBoostGain = (call.argument<Double>("micBoost") ?: 2.2).toFloat().coerceIn(1.0f, 4.0f)
                     result.success(true)
                 }
 
@@ -358,15 +422,6 @@ class MainActivity : FlutterActivity() {
                     }
                 }
 
-                "playPausePreview" -> {
-                    val path = mixedPath ?: recordedPath
-                    if (path == null || !File(path).exists()) {
-                        result.error("NO_RECORD", "Belum ada hasil rekaman vokal", null)
-                        return@setMethodCallHandler
-                    }
-                    playStopMediaPath(path, result)
-                }
-
                 "playFileByPath" -> {
                     val path = call.argument<String>("path") ?: ""
                     if (path.isEmpty() || !File(path).exists()) {
@@ -377,8 +432,8 @@ class MainActivity : FlutterActivity() {
                 }
 
                 "mixKaraoke" -> {
-                    val musicVol = (call.argument<Double>("musicVol") ?: 0.8).toFloat()
-                    val vocalVol = (call.argument<Double>("vocalVol") ?: 1.0).toFloat()
+                    val musicVol = (call.argument<Double>("musicVol") ?: 0.7).toFloat()
+                    val vocalVol = (call.argument<Double>("vocalVol") ?: 1.8).toFloat()
                     val vocalFilePath = recordedPath
                     val audioUri = selectedAudioUri
 
@@ -389,7 +444,7 @@ class MainActivity : FlutterActivity() {
 
                     thread(start = true) {
                         try {
-                            val outPath = mixVocalWithMusic(audioUri, File(vocalFilePath), musicVol, vocalVol)
+                            val outPath = mixVocalWithMusicM4a(audioUri, File(vocalFilePath), musicVol, vocalVol)
                             mixedPath = outPath
                             runOnUiThread { result.success(outPath) }
                         } catch (e: Exception) {
@@ -427,6 +482,7 @@ class MainActivity : FlutterActivity() {
 
     private fun startCleanMusicPlayer(audioUri: Uri) {
         stopMusicThread = false
+        applyOutputRouting()
         thread(start = true) {
             var extractor: MediaExtractor? = null
             var codec: MediaCodec? = null
@@ -460,7 +516,7 @@ class MainActivity : FlutterActivity() {
                 audioTrack = AudioTrack.Builder()
                     .setAudioAttributes(
                         AudioAttributes.Builder()
-                            .setUsage(AudioAttributes.USAGE_MEDIA)
+                            .setUsage(if (audioOutputMode == "speaker") AudioAttributes.USAGE_VOICE_COMMUNICATION else AudioAttributes.USAGE_MEDIA)
                             .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
                             .build()
                     )
@@ -473,6 +529,10 @@ class MainActivity : FlutterActivity() {
                     )
                     .setBufferSizeInBytes(minBuf * 2)
                     .build()
+                activeAudioTrack = audioTrack
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                    audioTrack.preferredDevice = findOutputDevice(audioOutputMode)
+                }
                 audioTrack.play()
 
                 codec = MediaCodec.createDecoderByType(mime)
@@ -557,6 +617,7 @@ class MainActivity : FlutterActivity() {
             } catch (_: Exception) {
                 isMusicPlaying = false
             } finally {
+                activeAudioTrack = null
                 stopMusicThread = true
                 isMusicPlaying = false
                 try {
@@ -568,6 +629,407 @@ class MainActivity : FlutterActivity() {
                 } catch (_: Exception) {}
             }
         }
+    }
+
+    private fun startProMicRecording() {
+        val sampleRate = 44100
+        val channelConfig = AudioFormat.CHANNEL_IN_MONO
+        val audioFormat = AudioFormat.ENCODING_PCM_16BIT
+        val minBufSize = AudioRecord.getMinBufferSize(sampleRate, channelConfig, audioFormat)
+        val bufferSize = (minBufSize * 2).coerceAtLeast(4096)
+
+        val tempWav = File(cacheDir, "temp_vocal_${System.currentTimeMillis()}.wav")
+        val finalM4a = File(getRecordingsDir(), "${datePrefix()}_Rekaman.m4a")
+        recordedPath = finalM4a.absolutePath
+        mixedPath = null
+        isRecording = true
+
+        applyOutputRouting()
+
+        thread(start = true) {
+            var recorder: AudioRecord? = null
+            var monitorTrack: AudioTrack? = null
+            var ns: NoiseSuppressor? = null
+            var aec: AcousticEchoCanceler? = null
+            var agc: AutomaticGainControl? = null
+
+            try {
+                val source = if (audioOutputMode == "speaker") MediaRecorder.AudioSource.VOICE_COMMUNICATION else MediaRecorder.AudioSource.MIC
+                recorder = AudioRecord(source, sampleRate, channelConfig, audioFormat, bufferSize)
+
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && audioOutputMode == "speaker") {
+                    findWiredOrUsbMic()?.let { recorder.preferredDevice = it }
+                }
+
+                val sessionId = recorder.audioSessionId
+                if (noiseCutEnabled && NoiseSuppressor.isAvailable()) {
+                    ns = NoiseSuppressor.create(sessionId)?.apply { enabled = true }
+                }
+                if ((echoCancelEnabled || audioOutputMode == "speaker") && AcousticEchoCanceler.isAvailable()) {
+                    aec = AcousticEchoCanceler.create(sessionId)?.apply { enabled = true }
+                }
+                if (AutomaticGainControl.isAvailable()) {
+                    agc = AutomaticGainControl.create(sessionId)?.apply { enabled = true }
+                }
+
+                if (liveMonitorEnabled) {
+                    val monBuf = AudioTrack.getMinBufferSize(sampleRate, AudioFormat.CHANNEL_OUT_MONO, AudioFormat.ENCODING_PCM_16BIT)
+                    val tb = AudioTrack.Builder()
+                        .setAudioAttributes(
+                            AudioAttributes.Builder()
+                                .setUsage(if (audioOutputMode == "speaker") AudioAttributes.USAGE_VOICE_COMMUNICATION else AudioAttributes.USAGE_MEDIA)
+                                .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                                .build()
+                        )
+                        .setAudioFormat(
+                            AudioFormat.Builder()
+                                .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                                .setSampleRate(sampleRate)
+                                .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+                                .build()
+                        )
+                        .setBufferSizeInBytes(monBuf * 2)
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                        tb.setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
+                    }
+                    monitorTrack = tb.build()
+                    activeMonitorTrack = monitorTrack
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                        monitorTrack.preferredDevice = findOutputDevice(audioOutputMode)
+                    }
+                    monitorTrack.play()
+                }
+
+                val fos = FileOutputStream(tempWav)
+                writeWavHeader(fos, sampleRate, 1, 16, 0)
+
+                val buffer = ShortArray(bufferSize / 2)
+                val byteBuffer = ByteArray(buffer.size * 2)
+                val delaySamples = (sampleRate * 0.085).toInt()
+                val echoBuffer = FloatArray(delaySamples)
+                var echoIndex = 0
+                var totalBytes = 0L
+
+                recorder.startRecording()
+
+                while (isRecording) {
+                    val read = recorder.read(buffer, 0, buffer.size)
+                    if (read > 0) {
+                        var peak = 0
+                        val boost = micBoostGain
+                        for (i in 0 until read) {
+                            var sample = buffer[i].toFloat() * boost
+                            if (reverbEnabled) {
+                                val delayed = echoBuffer[echoIndex]
+                                sample += delayed * 0.22f
+                                echoBuffer[echoIndex] = sample
+                                echoIndex = (echoIndex + 1) % delaySamples
+                            }
+                            val clamped = sample.coerceIn(-32767f, 32767f).toInt().toShort()
+                            buffer[i] = clamped
+                            if (abs(clamped.toInt()) > peak) peak = abs(clamped.toInt())
+                            byteBuffer[i * 2] = (clamped.toInt() and 0xFF).toByte()
+                            byteBuffer[i * 2 + 1] = ((clamped.toInt() shr 8) and 0xFF).toByte()
+                        }
+                        if (liveMonitorEnabled) {
+                            monitorTrack?.write(buffer, 0, read)
+                        }
+                        fos.write(byteBuffer, 0, read * 2)
+                        totalBytes += read * 2
+                        currentMicLevel = (peak / 32767.0).coerceIn(0.0, 1.0)
+                    }
+                }
+
+                fos.close()
+                updateWavHeader(tempWav, totalBytes)
+
+                // Kompres WAV -> M4A (AAC 128 kbps)
+                encodePcmWavToM4a(tempWav, finalM4a, sampleRate, 1)
+                tempWav.delete()
+            } catch (_: Exception) {
+                isRecording = false
+            } finally {
+                activeMonitorTrack = null
+                currentMicLevel = 0.0
+                try {
+                    monitorTrack?.stop()
+                    monitorTrack?.release()
+                    recorder?.stop()
+                    recorder?.release()
+                    ns?.release()
+                    aec?.release()
+                    agc?.release()
+                } catch (_: Exception) {}
+            }
+        }
+    }
+
+    private fun mixVocalWithMusicM4a(audioUri: Uri, vocalFile: File, musicVol: Float, vocalVol: Float): String {
+        val sampleRate = 44100
+        val tempMixWav = File(cacheDir, "temp_mix_${System.currentTimeMillis()}.wav")
+        val finalM4a = File(getRecordingsDir(), "${datePrefix()}_Mix.m4a")
+
+        // Decode vocal (M4A/WAV) ke PCM temp
+        val vocalPcmFile = File(cacheDir, "temp_v_pcm_${System.currentTimeMillis()}.pcm")
+        decodeToMonoPcm(Uri.fromFile(vocalFile), vocalPcmFile)
+
+        val extractor = MediaExtractor()
+        extractor.setDataSource(this, audioUri, null)
+        var trackIndex = -1
+        var format: MediaFormat? = null
+        for (i in 0 until extractor.trackCount) {
+            val f = extractor.getTrackFormat(i)
+            val mime = f.getString(MediaFormat.KEY_MIME) ?: ""
+            if (mime.startsWith("audio/")) {
+                trackIndex = i
+                format = f
+                break
+            }
+        }
+        if (trackIndex < 0 || format == null) {
+            extractor.release()
+            vocalPcmFile.delete()
+            throw Exception("Track audio musik tidak ditemukan")
+        }
+
+        extractor.selectTrack(trackIndex)
+        val mime = format.getString(MediaFormat.KEY_MIME)!!
+        val channels = if (format.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) format.getInteger(MediaFormat.KEY_CHANNEL_COUNT) else 2
+        val codec = MediaCodec.createDecoderByType(mime)
+        codec.configure(format, null, null, 0)
+        codec.start()
+
+        val vocalIn = FileInputStream(vocalPcmFile)
+        val outFos = FileOutputStream(tempMixWav)
+        writeWavHeader(outFos, sampleRate, 1, 16, 0)
+
+        val info = MediaCodec.BufferInfo()
+        val vocalBytes = ByteArray(2)
+        val outBuf = ByteArray(4096)
+        var outPos = 0
+        var totalOutBytes = 0L
+        var isEOS = false
+        var sawVocalEnd = false
+
+        while (!sawVocalEnd) {
+            if (!isEOS) {
+                val inIdx = codec.dequeueInputBuffer(5000)
+                if (inIdx >= 0) {
+                    val buf = codec.getInputBuffer(inIdx)!!
+                    val sampleSize = extractor.readSampleData(buf, 0)
+                    if (sampleSize < 0) {
+                        codec.queueInputBuffer(inIdx, 0, 0, 0, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+                        isEOS = true
+                    } else {
+                        codec.queueInputBuffer(inIdx, 0, sampleSize, extractor.sampleTime, 0)
+                        extractor.advance()
+                    }
+                }
+            }
+
+            val outIdx = codec.dequeueOutputBuffer(info, 5000)
+            if (outIdx >= 0) {
+                val buf = codec.getOutputBuffer(outIdx)!!
+                buf.order(ByteOrder.LITTLE_ENDIAN)
+                while (buf.remaining() >= 2 * channels && !sawVocalEnd) {
+                    val musicSample: Float = if (channels >= 2) {
+                        val l = buf.short.toFloat()
+                        val r = buf.short.toFloat()
+                        for (c in 2 until channels) {
+                            if (buf.remaining() >= 2) buf.short
+                        }
+                        (l + r) * 0.5f
+                    } else {
+                        buf.short.toFloat()
+                    }
+
+                    val vRead = vocalIn.read(vocalBytes)
+                    if (vRead < 2) {
+                        sawVocalEnd = true
+                        break
+                    }
+                    val vSample = ((vocalBytes[1].toInt() shl 8) or (vocalBytes[0].toInt() and 0xFF)).toShort().toFloat()
+                    val mixed = (musicSample * musicVol + vSample * vocalVol).coerceIn(-32767f, 32767f).toInt().toShort()
+
+                    outBuf[outPos++] = (mixed.toInt() and 0xFF).toByte()
+                    outBuf[outPos++] = ((mixed.toInt() shr 8) and 0xFF).toByte()
+                    if (outPos >= outBuf.size) {
+                        outFos.write(outBuf, 0, outPos)
+                        totalOutBytes += outPos
+                        outPos = 0
+                    }
+                }
+                codec.releaseOutputBuffer(outIdx, false)
+                if ((info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) break
+            }
+        }
+
+        if (outPos > 0) {
+            outFos.write(outBuf, 0, outPos)
+            totalOutBytes += outPos
+        }
+
+        outFos.close()
+        updateWavHeader(tempMixWav, totalOutBytes)
+        vocalIn.close()
+        vocalPcmFile.delete()
+        codec.stop()
+        codec.release()
+        extractor.release()
+
+        encodePcmWavToM4a(tempMixWav, finalM4a, sampleRate, 1)
+        tempMixWav.delete()
+        return finalM4a.absolutePath
+    }
+
+    private fun decodeToMonoPcm(uri: Uri, outPcmFile: File) {
+        val extractor = MediaExtractor()
+        extractor.setDataSource(this, uri, null)
+        var trackIndex = -1
+        var format: MediaFormat? = null
+        for (i in 0 until extractor.trackCount) {
+            val f = extractor.getTrackFormat(i)
+            val mime = f.getString(MediaFormat.KEY_MIME) ?: ""
+            if (mime.startsWith("audio/")) {
+                trackIndex = i
+                format = f
+                break
+            }
+        }
+        if (trackIndex < 0 || format == null) {
+            extractor.release()
+            throw Exception("Track vokal tidak ditemukan")
+        }
+        extractor.selectTrack(trackIndex)
+        val mime = format.getString(MediaFormat.KEY_MIME)!!
+        val channels = if (format.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) format.getInteger(MediaFormat.KEY_CHANNEL_COUNT) else 1
+        val codec = MediaCodec.createDecoderByType(mime)
+        codec.configure(format, null, null, 0)
+        codec.start()
+
+        val fos = FileOutputStream(outPcmFile)
+        val info = MediaCodec.BufferInfo()
+        var isEOS = false
+        val outChunk = ByteArray(4096)
+        var outPos = 0
+
+        while (true) {
+            if (!isEOS) {
+                val inIdx = codec.dequeueInputBuffer(5000)
+                if (inIdx >= 0) {
+                    val buf = codec.getInputBuffer(inIdx)!!
+                    val sz = extractor.readSampleData(buf, 0)
+                    if (sz < 0) {
+                        codec.queueInputBuffer(inIdx, 0, 0, 0, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+                        isEOS = true
+                    } else {
+                        codec.queueInputBuffer(inIdx, 0, sz, extractor.sampleTime, 0)
+                        extractor.advance()
+                    }
+                }
+            }
+            val outIdx = codec.dequeueOutputBuffer(info, 5000)
+            if (outIdx >= 0) {
+                val buf = codec.getOutputBuffer(outIdx)!!
+                buf.order(ByteOrder.LITTLE_ENDIAN)
+                while (buf.remaining() >= 2 * channels) {
+                    val s = if (channels >= 2) {
+                        val l = buf.short.toInt()
+                        val r = buf.short.toInt()
+                        for (c in 2 until channels) if (buf.remaining() >= 2) buf.short
+                        ((l + r) / 2).toShort()
+                    } else {
+                        buf.short
+                    }
+                    outChunk[outPos++] = (s.toInt() and 0xFF).toByte()
+                    outChunk[outPos++] = ((s.toInt() shr 8) and 0xFF).toByte()
+                    if (outPos >= outChunk.size) {
+                        fos.write(outChunk, 0, outPos)
+                        outPos = 0
+                    }
+                }
+                codec.releaseOutputBuffer(outIdx, false)
+                if ((info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) break
+            }
+        }
+        if (outPos > 0) fos.write(outChunk, 0, outPos)
+        fos.close()
+        codec.stop()
+        codec.release()
+        extractor.release()
+    }
+
+    private fun encodePcmWavToM4a(wavFile: File, outM4a: File, sampleRate: Int, channels: Int) {
+        val format = MediaFormat.createAudioFormat(MediaFormat.MIMETYPE_AUDIO_AAC, sampleRate, channels).apply {
+            setInteger(MediaFormat.KEY_AAC_PROFILE, MediaCodecInfo.CodecProfileLevel.AACObjectLC)
+            setInteger(MediaFormat.KEY_BIT_RATE, 128000)
+            setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 16384)
+        }
+        val encoder = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_AUDIO_AAC)
+        encoder.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+        encoder.start()
+
+        val muxer = MediaMuxer(outM4a.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
+        var trackIndex = -1
+        var muxerStarted = false
+
+        val fis = FileInputStream(wavFile)
+        fis.skip(44)
+        val inputChunk = ByteArray(4096)
+        val info = MediaCodec.BufferInfo()
+        var totalSamples = 0L
+        var inputDone = false
+        var outputDone = false
+
+        while (!outputDone) {
+            if (!inputDone) {
+                val inIdx = encoder.dequeueInputBuffer(5000)
+                if (inIdx >= 0) {
+                    val buf = encoder.getInputBuffer(inIdx)!!
+                    buf.clear()
+                    val read = fis.read(inputChunk, 0, minOf(inputChunk.size, buf.remaining()))
+                    if (read < 0) {
+                        encoder.queueInputBuffer(inIdx, 0, 0, (totalSamples * 1_000_000L) / sampleRate, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+                        inputDone = true
+                    } else {
+                        buf.put(inputChunk, 0, read)
+                        val ptsUs = (totalSamples * 1_000_000L) / sampleRate
+                        totalSamples += (read / (2 * channels))
+                        encoder.queueInputBuffer(inIdx, 0, read, ptsUs, 0)
+                    }
+                }
+            }
+
+            val outIdx = encoder.dequeueOutputBuffer(info, 5000)
+            when {
+                outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
+                    trackIndex = muxer.addTrack(encoder.outputFormat)
+                    muxer.start()
+                    muxerStarted = true
+                }
+                outIdx >= 0 -> {
+                    val outBuf = encoder.getOutputBuffer(outIdx)!!
+                    if ((info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0) {
+                        info.size = 0
+                    }
+                    if (info.size > 0 && muxerStarted) {
+                        outBuf.position(info.offset)
+                        outBuf.limit(info.offset + info.size)
+                        muxer.writeSampleData(trackIndex, outBuf, info)
+                    }
+                    encoder.releaseOutputBuffer(outIdx, false)
+                    if ((info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
+                        outputDone = true
+                    }
+                }
+            }
+        }
+
+        fis.close()
+        encoder.stop()
+        encoder.release()
+        if (muxerStarted) muxer.stop()
+        muxer.release()
     }
 
     private fun searchOnlineLyricsList(title: String, artist: String): ArrayList<HashMap<String, Any>> {
@@ -583,9 +1045,8 @@ class MainActivity : FlutterActivity() {
             requestMethod = "GET"
             connectTimeout = 10000
             readTimeout = 10000
-            setRequestProperty("User-Agent", "NadaKTV/1.8.1 (Android)")
+            setRequestProperty("User-Agent", "NadaKTV/1.9.0 (Android)")
         }
-
         if (conn.responseCode != 200) throw Exception("Server lirik merespons kode ${conn.responseCode}")
         val body = BufferedReader(InputStreamReader(conn.inputStream)).use { it.readText() }
         conn.disconnect()
@@ -598,7 +1059,6 @@ class MainActivity : FlutterActivity() {
             val synced = if (!obj.isNull("syncedLyrics")) obj.optString("syncedLyrics", "") else ""
             val plain = if (!obj.isNull("plainLyrics")) obj.optString("plainLyrics", "") else ""
             if (synced.isBlank() && plain.isBlank()) continue
-
             results.add(hashMapOf(
                 "trackName" to obj.optString("trackName", title),
                 "artistName" to obj.optString("artistName", artist),
@@ -624,9 +1084,7 @@ class MainActivity : FlutterActivity() {
                 val ms = if (msRaw.length == 2) msRaw.toLong() * 10 else msRaw.toLong()
                 val timeMs = (min * 60 + sec) * 1000 + ms
                 val text = match.groupValues[4].trim()
-                if (text.isNotEmpty()) {
-                    lines.add(hashMapOf("timeMs" to timeMs, "text" to text))
-                }
+                if (text.isNotEmpty()) lines.add(hashMapOf("timeMs" to timeMs, "text" to text))
             }
         }
         lines.sortBy { it["timeMs"] as Long }
@@ -704,216 +1162,6 @@ class MainActivity : FlutterActivity() {
                 }
             }
         }
-    }
-
-    private fun startProMicRecording() {
-        val sampleRate = 44100
-        val channelConfig = AudioFormat.CHANNEL_IN_MONO
-        val audioFormat = AudioFormat.ENCODING_PCM_16BIT
-        val minBufSize = AudioRecord.getMinBufferSize(sampleRate, channelConfig, audioFormat)
-        val bufferSize = (minBufSize * 2).coerceAtLeast(4096)
-
-        val outFile = File(getRecordingsDir(), "${datePrefix()}_Rekaman.wav")
-        recordedPath = outFile.absolutePath
-        mixedPath = null
-        isRecording = true
-
-        thread(start = true) {
-            var recorder: AudioRecord? = null
-            var ns: NoiseSuppressor? = null
-            var aec: AcousticEchoCanceler? = null
-            var agc: AutomaticGainControl? = null
-
-            try {
-                recorder = AudioRecord(
-                    MediaRecorder.AudioSource.VOICE_COMMUNICATION,
-                    sampleRate,
-                    channelConfig,
-                    audioFormat,
-                    bufferSize
-                )
-
-                val sessionId = recorder.audioSessionId
-                if (noiseCutEnabled && NoiseSuppressor.isAvailable()) {
-                    ns = NoiseSuppressor.create(sessionId)?.apply { enabled = true }
-                }
-                if (echoCancelEnabled && AcousticEchoCanceler.isAvailable()) {
-                    aec = AcousticEchoCanceler.create(sessionId)?.apply { enabled = true }
-                }
-                if (AutomaticGainControl.isAvailable()) {
-                    agc = AutomaticGainControl.create(sessionId)?.apply { enabled = true }
-                }
-
-                val fos = FileOutputStream(outFile)
-                writeWavHeader(fos, sampleRate, 1, 16, 0)
-
-                val buffer = ShortArray(bufferSize / 2)
-                val byteBuffer = ByteArray(buffer.size * 2)
-                val delaySamples = (sampleRate * 0.085).toInt()
-                val echoBuffer = FloatArray(delaySamples)
-                var echoIndex = 0
-                var prevInput = 0f
-                var prevOutput = 0f
-                var totalBytes = 0L
-
-                recorder.startRecording()
-
-                while (isRecording) {
-                    val read = recorder.read(buffer, 0, buffer.size)
-                    if (read > 0) {
-                        var peak = 0
-                        for (i in 0 until read) {
-                            val raw = buffer[i].toFloat()
-                            val filtered = 0.99f * (prevOutput + raw - prevInput)
-                            prevInput = raw
-                            prevOutput = filtered
-
-                            var processed = filtered
-                            if (reverbEnabled) {
-                                val delayed = echoBuffer[echoIndex]
-                                processed = filtered + (delayed * 0.20f)
-                                echoBuffer[echoIndex] = processed
-                                echoIndex = (echoIndex + 1) % delaySamples
-                            }
-
-                            val clamped = processed.coerceIn(-32767f, 32767f).toInt().toShort()
-                            if (abs(clamped.toInt()) > peak) peak = abs(clamped.toInt())
-
-                            byteBuffer[i * 2] = (clamped.toInt() and 0xFF).toByte()
-                            byteBuffer[i * 2 + 1] = ((clamped.toInt() shr 8) and 0xFF).toByte()
-                        }
-                        fos.write(byteBuffer, 0, read * 2)
-                        totalBytes += read * 2
-                        currentMicLevel = (peak / 32767.0).coerceIn(0.0, 1.0)
-                    }
-                }
-
-                fos.close()
-                updateWavHeader(outFile, totalBytes)
-            } catch (_: Exception) {
-                isRecording = false
-            } finally {
-                currentMicLevel = 0.0
-                try {
-                    recorder?.stop()
-                    recorder?.release()
-                    ns?.release()
-                    aec?.release()
-                    agc?.release()
-                } catch (_: Exception) {}
-            }
-        }
-    }
-
-    private fun mixVocalWithMusic(audioUri: Uri, vocalWav: File, musicVol: Float, vocalVol: Float): String {
-        val sampleRate = 44100
-        val outFile = File(getRecordingsDir(), "${datePrefix()}_Mix.wav")
-
-        val extractor = MediaExtractor()
-        extractor.setDataSource(this, audioUri, null)
-        var trackIndex = -1
-        var format: MediaFormat? = null
-        for (i in 0 until extractor.trackCount) {
-            val f = extractor.getTrackFormat(i)
-            val mime = f.getString(MediaFormat.KEY_MIME) ?: ""
-            if (mime.startsWith("audio/")) {
-                trackIndex = i
-                format = f
-                break
-            }
-        }
-        if (trackIndex < 0 || format == null) {
-            extractor.release()
-            throw Exception("Track audio tidak ditemukan")
-        }
-
-        extractor.selectTrack(trackIndex)
-        val mime = format.getString(MediaFormat.KEY_MIME)!!
-        val channels = if (format.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) format.getInteger(MediaFormat.KEY_CHANNEL_COUNT) else 2
-        val codec = MediaCodec.createDecoderByType(mime)
-        codec.configure(format, null, null, 0)
-        codec.start()
-
-        val vocalIn = FileInputStream(vocalWav)
-        vocalIn.skip(44)
-
-        val outFos = FileOutputStream(outFile)
-        writeWavHeader(outFos, sampleRate, 1, 16, 0)
-
-        val info = MediaCodec.BufferInfo()
-        val vocalBytes = ByteArray(2)
-        val outBuf = ByteArray(4096)
-        var outPos = 0
-        var totalOutBytes = 0L
-        var isEOS = false
-        var sawVocalEnd = false
-
-        while (!sawVocalEnd) {
-            if (!isEOS) {
-                val inIdx = codec.dequeueInputBuffer(5000)
-                if (inIdx >= 0) {
-                    val buf = codec.getInputBuffer(inIdx)!!
-                    val sampleSize = extractor.readSampleData(buf, 0)
-                    if (sampleSize < 0) {
-                        codec.queueInputBuffer(inIdx, 0, 0, 0, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
-                        isEOS = true
-                    } else {
-                        codec.queueInputBuffer(inIdx, 0, sampleSize, extractor.sampleTime, 0)
-                        extractor.advance()
-                    }
-                }
-            }
-
-            val outIdx = codec.dequeueOutputBuffer(info, 5000)
-            if (outIdx >= 0) {
-                val buf = codec.getOutputBuffer(outIdx)!!
-                buf.order(ByteOrder.LITTLE_ENDIAN)
-                while (buf.remaining() >= 2 * channels && !sawVocalEnd) {
-                    val musicSample: Float = if (channels >= 2) {
-                        val l = buf.short.toFloat()
-                        val r = buf.short.toFloat()
-                        for (c in 2 until channels) {
-                            if (buf.remaining() >= 2) buf.short
-                        }
-                        (l + r) * 0.5f
-                    } else {
-                        buf.short.toFloat()
-                    }
-
-                    val vRead = vocalIn.read(vocalBytes)
-                    if (vRead < 2) {
-                        sawVocalEnd = true
-                        break
-                    }
-                    val vSample = ((vocalBytes[1].toInt() shl 8) or (vocalBytes[0].toInt() and 0xFF)).toShort().toFloat()
-                    val mixed = (musicSample * musicVol + vSample * vocalVol).coerceIn(-32767f, 32767f).toInt().toShort()
-
-                    outBuf[outPos++] = (mixed.toInt() and 0xFF).toByte()
-                    outBuf[outPos++] = ((mixed.toInt() shr 8) and 0xFF).toByte()
-                    if (outPos >= outBuf.size) {
-                        outFos.write(outBuf, 0, outPos)
-                        totalOutBytes += outPos
-                        outPos = 0
-                    }
-                }
-                codec.releaseOutputBuffer(outIdx, false)
-                if ((info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) break
-            }
-        }
-
-        if (outPos > 0) {
-            outFos.write(outBuf, 0, outPos)
-            totalOutBytes += outPos
-        }
-
-        outFos.close()
-        updateWavHeader(outFile, totalOutBytes)
-        vocalIn.close()
-        codec.stop()
-        codec.release()
-        extractor.release()
-
-        return outFile.absolutePath
     }
 
     private fun writeWavHeader(out: FileOutputStream, sampleRate: Int, channels: Int, bitDepth: Int, totalAudioLen: Long) {
